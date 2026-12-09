@@ -2327,6 +2327,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                 // range.
                 self.close_read_range();
                 let point = RowKey::Int(*int_key);
+                cursor_work(&self.work).read_range();
                 self.add_read_range(
                     Bound::Included(point.clone()),
                     Bound::Included(point),
@@ -2877,6 +2878,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     fn open_read_range(&mut self, start: Bound<RowKey>, dir: IterationDirection) {
         if let Some(ranges) = self.read_ranges.as_deref_mut() {
             ranges.open = Some(OpenRange { start, dir });
+            cursor_work(&self.work).read_range();
         }
     }
 

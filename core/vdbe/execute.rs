@@ -1355,7 +1355,7 @@ pub(super) fn op_open_read(
                         *root_page,
                         index,
                         btree_cursor,
-                        None,
+                        program.fk_reads.get(*cursor_id),
                     )?,
                     None => MvCursor::new(
                         mv_store,
@@ -1364,7 +1364,7 @@ pub(super) fn op_open_read(
                         *root_page,
                         MvccCursorType::Table,
                         btree_cursor,
-                        None,
+                        program.fk_reads.get(*cursor_id),
                     )?,
                 };
                 Ok(OpenedBTree::Mvcc(Box::new(
@@ -3324,7 +3324,25 @@ pub(crate) fn halt(
             connection.set_changes(state.n_change.load(Ordering::SeqCst));
             connection.add_total_changes(state.n_total_change.load(Ordering::SeqCst));
         }
+
+        end_fk_reads(program, state);
         Ok(InsnFunctionStepResult::Done)
+    }
+}
+
+/// Ends the recording of the foreign key reads of a statement that is done. Its
+/// cursors can stay open until the application resets it, also while the
+/// transaction commits.
+fn end_fk_reads(program: &Program, state: &mut ProgramState) {
+    for cursor_id in program.fk_reads.cursor_ids() {
+        // A check that did not run did not open its cursor.
+        let Some(cursor) = &mut state.cursors[cursor_id] else {
+            continue;
+        };
+
+        if let Some(cursor) = (cursor.as_btree_mut() as &mut dyn Any).downcast_mut::<MvCursor>() {
+            cursor.flush_read_ranges();
+        }
     }
 }
 
@@ -13175,7 +13193,7 @@ pub(super) fn op_open_write(
                             root_page,
                             index,
                             btree_cursor,
-                            None,
+                            program.fk_reads.get(*cursor_id),
                         )?,
                         None => MvCursor::new(
                             mv_store,
@@ -13184,7 +13202,7 @@ pub(super) fn op_open_write(
                             root_page,
                             MvccCursorType::Table,
                             btree_cursor,
-                            None,
+                            program.fk_reads.get(*cursor_id),
                         )?,
                     };
                     Ok(OpenedBTree::Mvcc(Box::new(
@@ -15969,7 +15987,9 @@ pub(super) fn op_open_dup(
                             root_page,
                             MvccCursorType::Table,
                             cursor,
-                            None,
+                            // The copy reads for the same purpose as the cursor
+                            // it copies.
+                            program.fk_reads.get(*original_cursor_id),
                         )?
                         .with_work_counters(state.cursor_work.clone()),
                     ))
