@@ -50,7 +50,8 @@ use crate::{
     return_corrupt, return_if_io,
     types::{
         compare_immutable_iter, first_integer, index_rowid, integer_at_end, AsValueRef, IOResult,
-        ImmutableRecord, ImmutableRecordRef, InlineValues, SeekKey, SeekOp, Value, ValueRef,
+        ImmutableRecord, ImmutableRecordRef, InlineValues, SeekKey, SeekOp, SeekPurpose, Value,
+        ValueRef,
     },
     LimboError, Result,
 };
@@ -911,9 +912,27 @@ pub trait CursorTrait: Any + Send + Sync {
     }
     /// Move the cursor based on the key and the type of operation (op).
     fn seek(&mut self, key: SeekKey<'_>, op: SeekOp) -> IOResultOr<SeekResult>;
-    /// Seek using registers directly without serializing them into an ImmutableRecord first.
-    /// This avoids heap allocation and serialization overhead in hot paths like index lookups.
-    fn seek_unpacked(&mut self, registers: &[Register], op: SeekOp) -> IOResultOr<SeekResult>;
+    /// Seek using registers directly without serializing them into an
+    /// ImmutableRecord first. This avoids heap allocation and serialization
+    /// overhead in hot paths like index lookups. `purpose` tells whether the
+    /// statement reads from the position of the seek.
+    fn seek_unpacked(
+        &mut self,
+        registers: &[Register],
+        op: SeekOp,
+        purpose: SeekPurpose,
+    ) -> IOResultOr<SeekResult>;
+
+    /// [`CursorTrait::seek`] for `purpose`. A cursor that records the reads of
+    /// its transaction does not record a seek for a write.
+    fn seek_for(
+        &mut self,
+        key: SeekKey<'_>,
+        op: SeekOp,
+        _purpose: SeekPurpose,
+    ) -> IOResultOr<SeekResult> {
+        self.seek(key, op)
+    }
     /// Insert a record in the position the cursor is at.
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()>;
     /// Delete a record in the position the cursor is at.
@@ -6953,7 +6972,12 @@ impl CursorTrait for BTreeCursor {
     }
 
     #[cfg_attr(debug_assertions, instrument(skip(self, registers), level = Level::DEBUG))]
-    fn seek_unpacked(&mut self, registers: &[Register], op: SeekOp) -> IOResultOr<SeekResult> {
+    fn seek_unpacked(
+        &mut self,
+        registers: &[Register],
+        op: SeekOp,
+        _purpose: SeekPurpose,
+    ) -> IOResultOr<SeekResult> {
         self.skip_advance = false;
         // Empty trace to capture the span information
         tracing::trace!("");
