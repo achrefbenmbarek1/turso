@@ -606,6 +606,8 @@ fn translate_leaf_condition_expr(
         ast::Expr::FunctionCallStar { .. } => {
             crate::bail_parse_error!("FunctionCallStar in WHERE clause is not supported");
         }
+        // SQLite refuses a RAISE outside a trigger only when it codes the
+        // query.
         ast::Expr::Raise(_, _) => {
             crate::bail_parse_error!("RAISE in WHERE clause is not supported");
         }
