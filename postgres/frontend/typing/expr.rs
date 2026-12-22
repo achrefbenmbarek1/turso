@@ -528,6 +528,15 @@ impl ParseState<'_> {
             return Ok(comparisons.remove(0));
         };
         let (lhs, query_type) = self.transform_any_all_sublink(name, all, left, subquery_id)?;
+        if self.can_change_between_subquery_rows(&lhs)? {
+            // FIXME(pg-subplan): PostgreSQL computes the left side again for each row that it
+            // compares. Core computes it once and compares it with each different row. A scan of
+            // all rows that computes the left side for each one would replace this.
+            return Err(Report::unsupported(
+                "a volatile function on the left of ANY or ALL of a subquery is not supported, except with = ANY",
+            )
+            .into());
+        }
         Ok(Expr::SubqueryResult {
             subquery_id,
             lhs: Some(Box::new(lhs)),
@@ -597,6 +606,41 @@ impl ParseState<'_> {
             },
         };
         Ok((lhs, query_type))
+    }
+
+    /// Whether `expr`, on the left of ANY or ALL of a subquery, can have different values for two
+    /// rows of the subquery in PostgreSQL, as `nextval('s')` has. Unlike
+    /// `contain_volatile_functions`, this skips what is computed once before the comparison:
+    /// aggregates, and a subquery that reads no column of the queries around it.
+    fn can_change_between_subquery_rows(&self, expr: &Expr) -> Result<bool> {
+        match expr {
+            Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. } => {
+                unreachable!("name binding types or refuses each call before the node around it")
+            }
+            Expr::SubqueryResult { subquery_id, .. }
+                if !self.cx.subquery_outer_tables(*subquery_id).is_empty()
+                    && self.cx.subquery_calls_volatile_function(*subquery_id) =>
+            {
+                return Ok(true);
+            }
+            Expr::Typed(node) => match node.as_ref() {
+                Typed::Aggregate { .. } => return Ok(false),
+                // pg_proc has no other volatile function that a node can call: the functions of
+                // operators and types are stable or immutable.
+                Typed::Func { function, .. } if self.proc_row(function.0)?.provolatile == 'v' => {
+                    return Ok(true);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        let mut found = Ok(false);
+        for_each_child(expr, &mut |child| {
+            if matches!(found, Ok(false)) {
+                found = self.can_change_between_subquery_rows(child);
+            }
+        });
+        found
     }
 
     /// Port of `transformAExprDistinct`. `distinct` is true for IS DISTINCT FROM.
