@@ -43,7 +43,7 @@ pub use catalog::{
     RewrittenTrigger, RewrittenView, StateRows, StoredSchema, StoredSchemaRow, TableText,
     TempTriggerOfRenamedTable,
 };
-pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
+pub use checks::{DialectChecks, DroppedRelation, RowCountColumn, UsingColumnProblem};
 pub use expression::PreparedExpression;
 pub use facts::{
     DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, SchemaFacts, ValueFacts, WriteFacts,
