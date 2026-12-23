@@ -3033,6 +3033,7 @@ mod typing {
                 names: NameFacts {
                     plain_with_query_sees_itself_and_later_queries: false,
                     binding_stops_at_first_error: true,
+                    using_makes_new_column: true,
                     ..SQLITE_FACTS.names
                 },
                 queries: QueryFacts {
@@ -4096,7 +4097,7 @@ mod typing {
                     })?;
                     *node = self.operator(name, *left, *right, context)?;
                 }
-                // The equality of two columns that JOIN USING names.
+                // The equality and the value of two columns that JOIN USING names.
                 Expr::Unresolved(unresolved) => match *unresolved {
                     ast::Unresolved::Operator {
                         name,
@@ -4111,6 +4112,15 @@ mod typing {
                             fields: row.fields,
                             colnames: None,
                             ty: RECORD,
+                        });
+                    }
+                    // The column that FULL JOIN USING makes of the two columns.
+                    ast::Unresolved::Coalesce(mut args) => {
+                        let ty = self.settle_all(&mut args, "COALESCE", context)?;
+                        *node = typed(Typed::Coalesce {
+                            ty,
+                            collation: CollationId::NONE,
+                            args,
                         });
                     }
                     other => {
@@ -7951,17 +7961,12 @@ fn typer_completes_the_result_list_of_a_parenthesized_join() {
         "SELECT b.rowid, b.y FROM a JOIN (b JOIN c ON c.z < b.y) ON a.x < b.y",
         &["2|4"],
     );
-    // FIXME(pg-typer-hooks): a FULL JOIN USING column needs a typed COALESCE, so `*` refuses it.
-    for sql in [
-        "SELECT * FROM a FULL JOIN c USING (x)",
-        "SELECT b.y FROM b JOIN (a FULL JOIN c USING (x)) ON true",
-    ] {
-        let error = typed_error(&conn, sql);
-        assert!(
-            matches!(error, LimboError::NotSupported(_)),
-            "{sql}: {error}"
-        );
-    }
+    // The merged column of a FULL JOIN is COALESCE(a.x, c.x), and comes first.
+    check("SELECT * FROM a FULL JOIN c USING (x)", &["1|3", "5|NULL"]);
+    check(
+        "SELECT b.y, x FROM b JOIN (a FULL JOIN c USING (x)) ON b.y < 10",
+        &["2|1", "4|1", "2|5", "4|5"],
+    );
 }
 
 /// A GROUP BY or ORDER BY alias of a column with a subquery copies the value, and the
