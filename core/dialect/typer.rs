@@ -10,6 +10,7 @@ use super::funcs::{
     AggregateRequest, DialectAggFunc, DialectArrayOps, DialectCompareFunc, DialectScalarFunc,
     DialectTableFunc, IoCoercion, ScalarRequest,
 };
+use crate::function::WindowFunc;
 use crate::namespace::NamespaceRef;
 use crate::security::roles::UsageRole;
 pub use crate::translate::optimizer::constraints::BinaryExprSide;
@@ -144,6 +145,10 @@ pub trait DialectTyper {
     /// Example: `sum(price)`, or `ARRAY(SELECT x FROM t)`.
     fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>>;
 
+    /// Which of the engine's window functions `function` is, such as `rank()`. Fails with 0A000
+    /// when it is none of them.
+    fn window_func(&self, function: ast::FunctionId) -> Result<WindowFunc>;
+
     /// Returns a function that returns rows.
     /// Example: `SELECT * FROM generate_series(1, 3)`.
     fn table_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectTableFunc>>;
@@ -250,6 +255,15 @@ pub trait StatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution>;
 
+    /// Checks a frame and casts its offsets to the right type. `order_by` has no repeated keys.
+    /// Example: `RANGE 1 PRECEDING` is an error without exactly one ORDER BY key.
+    fn window_frame(
+        &mut self,
+        frame: &mut ast::FrameClause,
+        order_by: &[&ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()>;
+
     /// Applies the rule of the clause that the expression is in (`place`).
     /// Example: PostgreSQL has no truthy values. `WHERE 't'` is cast to boolean and `WHERE 1`
     /// is an error.
@@ -284,8 +298,9 @@ pub trait StatementTyper {
     /// expression is true. pg_depend still says that `true OR b = 1` uses `b`.
     ///
     /// Core calls this one time for each part of an expression, before it inlines the SQL
-    /// function calls of that part. So the step must not change an aggregate call or the body
-    /// of an [ast::Typed::InlinableCall]: core ran the step on those when it bound them.
+    /// function calls of that part. So the step must not change an aggregate call, a window call
+    /// or the body of an [ast::Typed::InlinableCall]: core ran the step on those when it bound
+    /// them.
     fn simplify(&self, expr: &mut ast::Expr);
 
     /// Casts the inlined body of an SQL function to the function's return type.

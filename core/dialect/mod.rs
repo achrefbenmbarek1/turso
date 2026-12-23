@@ -52,10 +52,10 @@ pub use facts::{
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
-    DialectOrdering, DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, ScalarRequest,
-    TableFuncRows,
+    DialectOrdering, DialectScalarFunc, DialectTableFunc, FrameBoundPosition, IoCoercion, NodeOp,
+    ScalarRequest, TableFuncRows,
 };
-pub use refusal::{DropOfColumnReason, Refusal};
+pub use refusal::{DropOfColumnReason, Refusal, WindowPart};
 pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallTarget, DeclaredType,
     DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
@@ -719,6 +719,18 @@ pub enum LimitOffsetEvaluation {
     /// checks each value, and NULL means no limit. Example: `LIMIT -1` is an error.
     ByDialect,
 }
+
+/// When and how frame offsets are computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameOffsetEvaluation {
+    /// SQLite: again for each partition. The offset must be a constant number, 0 or more. RANGE
+    /// adds it or subtracts it.
+    EachPartition,
+    /// PostgreSQL: once, before the first row. The dialect checks the offset
+    /// ([NodeOp::FrameOffset]) and says which rows are inside a RANGE ([NodeOp::RangeBound]).
+    ByDialect,
+}
+
 /// Which UPDATE of a child row checks the foreign key of the row when the
 /// UPDATE assigns the child key columns, and the new child key is equal to
 /// the old one.
