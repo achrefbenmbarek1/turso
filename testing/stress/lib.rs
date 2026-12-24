@@ -1,9 +1,6 @@
-use std::fmt::{Display, Formatter};
-
 #[cfg(shuttle)]
 pub mod sync {
-    pub use super::async_barrier::AsyncBarrier;
-    pub use super::async_mutex::{AsyncMutex, AsyncMutexGuard};
+    pub use super::async_rwlock::AsyncRwLock;
     pub use shuttle::sync::atomic;
     pub use shuttle::sync::{Arc, Mutex, Weak};
     pub use std::sync::Mutex as StdMutex;
@@ -11,97 +8,60 @@ pub mod sync {
 
 #[cfg(not(shuttle))]
 pub mod sync {
-    pub use super::async_barrier::AsyncBarrier;
-    pub use super::async_mutex::{AsyncMutex, AsyncMutexGuard};
+    pub use super::async_rwlock::AsyncRwLock;
     pub use std::sync::{atomic, Arc, Mutex, Mutex as StdMutex, Weak};
 }
 
 #[cfg(shuttle)]
-mod async_mutex {
-    use shuttle::sync::Mutex;
-    pub use shuttle::sync::MutexGuard as AsyncMutexGuard;
+mod async_rwlock {
+    use shuttle::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-    pub struct AsyncMutex<T: ?Sized> {
-        inner: Mutex<T>,
+    pub struct AsyncRwLock<T: ?Sized> {
+        inner: RwLock<T>,
     }
 
-    impl<T> AsyncMutex<T> {
+    impl<T> AsyncRwLock<T> {
         pub fn new(value: T) -> Self {
             Self {
-                inner: Mutex::new(value),
+                inner: RwLock::new(value),
             }
         }
     }
 
-    impl<T: ?Sized> AsyncMutex<T> {
-        pub async fn lock(&self) -> AsyncMutexGuard<'_, T> {
-            self.inner.lock().unwrap()
+    impl<T: ?Sized> AsyncRwLock<T> {
+        pub async fn read(&self) -> RwLockReadGuard<'_, T> {
+            self.inner.read().unwrap()
+        }
+
+        pub async fn write(&self) -> RwLockWriteGuard<'_, T> {
+            self.inner.write().unwrap()
         }
     }
 }
 
 #[cfg(not(shuttle))]
-mod async_mutex {
-    use tokio::sync::Mutex;
-    pub use tokio::sync::MutexGuard as AsyncMutexGuard;
+mod async_rwlock {
+    use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-    pub struct AsyncMutex<T: ?Sized> {
-        inner: Mutex<T>,
+    pub struct AsyncRwLock<T: ?Sized> {
+        inner: RwLock<T>,
     }
 
-    impl<T> AsyncMutex<T> {
+    impl<T> AsyncRwLock<T> {
         pub fn new(value: T) -> Self {
             Self {
-                inner: Mutex::new(value),
+                inner: RwLock::new(value),
             }
         }
     }
 
-    impl<T: ?Sized> AsyncMutex<T> {
-        pub async fn lock(&self) -> AsyncMutexGuard<'_, T> {
-            self.inner.lock().await
-        }
-    }
-}
-
-#[cfg(shuttle)]
-mod async_barrier {
-    use shuttle::sync::Barrier;
-
-    pub struct AsyncBarrier {
-        inner: Barrier,
-    }
-
-    impl AsyncBarrier {
-        pub fn new(n: usize) -> Self {
-            Self {
-                inner: Barrier::new(n),
-            }
+    impl<T: ?Sized> AsyncRwLock<T> {
+        pub async fn read(&self) -> RwLockReadGuard<'_, T> {
+            self.inner.read().await
         }
 
-        pub async fn wait(&self) {
-            self.inner.wait();
-        }
-    }
-}
-
-#[cfg(not(shuttle))]
-mod async_barrier {
-    use tokio::sync::Barrier;
-
-    pub struct AsyncBarrier {
-        inner: Barrier,
-    }
-
-    impl AsyncBarrier {
-        pub fn new(n: usize) -> Self {
-            Self {
-                inner: Barrier::new(n),
-            }
-        }
-
-        pub async fn wait(&self) {
-            self.inner.wait().await;
+        pub async fn write(&self) -> RwLockWriteGuard<'_, T> {
+            self.inner.write().await
         }
     }
 }
@@ -131,11 +91,16 @@ pub mod thread {
 #[cfg(shuttle)]
 pub mod future {
     pub use shuttle::future::{spawn_local as spawn, JoinHandle};
+
+    /// Shuttle has no clock, so a sleep only lets the other tasks run.
+    pub async fn sleep(_duration: std::time::Duration) {
+        shuttle::future::yield_now().await;
+    }
 }
 
 #[cfg(not(shuttle))]
 pub mod future {
-    pub use tokio::{spawn, task::JoinHandle};
+    pub use tokio::{spawn, task::JoinHandle, time::sleep};
 }
 
 #[cfg(shuttle)]
@@ -160,18 +125,3 @@ pub fn note_progress() {
 
 #[cfg(not(shuttle))]
 pub fn note_progress() {}
-
-#[derive(Debug, Clone)]
-pub struct ThreadId(String);
-
-impl ThreadId {
-    pub fn new(thread_id: usize) -> Self {
-        Self(format!("Thread {thread_id}"))
-    }
-}
-
-impl Display for ThreadId {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0.as_str())
-    }
-}
