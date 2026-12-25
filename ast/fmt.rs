@@ -1114,8 +1114,24 @@ impl WriteSql for Literal {
             Self::Blob(ref blob) => s.blob_literal(blob),
             Self::Keyword(ref str) => s.text(str), // TODO validate that this is a keyword
             Self::Null => s.keyword("NULL"),
-            Self::True => s.text("TRUE"),
-            Self::False => s.text("FALSE"),
+            // SQLite reads the text `false` or `true` as a column when the
+            // table has a column of that name. Its parser drops the left
+            // operand of `x IN ()`, so `0 IN ()` is the same FALSE in SQLite
+            // and in Turso. The parentheses keep an operator around it from
+            // taking the `0` as its operand.
+            Self::True(spelling) | Self::False(spelling) if spelling.is_of_empty_in_list() => {
+                s.punct("(")?;
+                s.text("0")?;
+                if matches!(self, Self::True(_)) {
+                    s.keyword("NOT")?;
+                }
+                s.keyword("IN")?;
+                s.punct("(")?;
+                s.punct(")")?;
+                s.punct(")")
+            }
+            Self::True(spelling) => s.text(&spelling.spell("TRUE")),
+            Self::False(spelling) => s.text(&spelling.spell("FALSE")),
             Self::CurrentDate => s.text("CURRENT_DATE"),
             Self::CurrentTime => s.text("CURRENT_TIME"),
             Self::CurrentTimestamp => s.text("CURRENT_TIMESTAMP"),
