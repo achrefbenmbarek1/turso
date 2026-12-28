@@ -62,7 +62,7 @@ impl fmt::Display for Stop {
 }
 
 /// A session with the stress server. The server gives each session one
-/// database connection.
+/// database connection: a new one, or one that an earlier session used.
 pub(crate) struct Session {
     transport: Transport,
     /// False while the database connection of the session has an open
@@ -149,6 +149,16 @@ impl Session {
             Response::CheckFailed(cause) => Err(Stop::CheckFailed(cause)),
             Response::NotSetUp => Err(Stop::NotSetUp),
             response => unexpected("SqliteIntegrityCheck", &response),
+        }
+    }
+
+    /// Ask for a connection that an earlier session used. If the server
+    /// keeps connections, `choice` selects one of them, and the statements
+    /// of this session run on it.
+    pub(crate) async fn kept_connection(&mut self, choice: u64) -> Result<(), Stop> {
+        match self.call(Request::KeptConnection { choice }).await? {
+            Response::Done => Ok(()),
+            response => unexpected("KeptConnection", &response),
         }
     }
 

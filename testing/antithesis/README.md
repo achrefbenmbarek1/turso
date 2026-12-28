@@ -39,6 +39,12 @@ The `stress` template runs `turso_stress` (`testing/stress`) as one server and m
 
 Thus Antithesis decides how many commands run at the same time, in which order they run, and when the test ends.
 
+The server keeps the database connection of a command that ends, up to 8 connections. In 3 of 4 runs, a command of
+the workload continues with one of these connections, and its random numbers select which one. In the other runs, it
+gets a new connection. Thus a command also starts with the state that an earlier command left in a connection: the
+page cache, and the state after a statement or a checkpoint that failed. A close of the database closes the kept
+connections too.
+
 | Files | What the command does |
 | --- | --- |
 | `first_*.sh` | Creates the database. Antithesis runs exactly one `first_` command in a timeline, so each file is one variant of the test: a journal mode, an IO backend, or the FTS workload. |
@@ -196,13 +202,14 @@ The other files are in the same directory:
 Each line of the SQL log has one statement, then a comment with the session that ran it and its result:
 
 ```
-INSERT INTO t (x) VALUES (1); -- [session:12:hot-rows-0f3a9c61d2e4b7a8] OK
+INSERT INTO t (x) VALUES (1); -- [session:12:hot-rows-0f3a9c61d2e4b7a8 conn:5] OK
 ```
 
-A session is one run of a test command, and the server gives each session its own database connection. Sometimes it's
+A session is one run of a test command. `conn:5` is the database connection that ran the statement. Two sessions
+that have the same number used the same connection, one after the other. Sometimes it's
 enough to feed the SQL to Turso to reproduce the issue: redirect the file to `cargo run`, using the same VFS as the
-test. One connection then runs the statements of all the sessions. To get the statements of one session only, filter
-the lines with `grep`.
+test. One connection then runs the statements of all the sessions. To get the statements of one session or of one
+connection only, filter the lines with `grep`.
 
 If that doesn't do it, then it's going to take more work. You can try observing the state of the B-trees
 using [sqlite-viz](https://github.com/LeMikaelF/sqlite-viz). SQLite (and possibly Turso) can mask corruption. sqlite-viz

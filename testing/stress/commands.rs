@@ -33,6 +33,11 @@ const MAX_TRANSACTIONS: u32 = 8;
 /// savepoint steps in [`TransactionProfile`] compare with this number.
 const STATEMENT_WEIGHT: u32 = 6;
 
+/// A command of the workload continues with a connection that an earlier
+/// command used in this share of its runs. In the other runs, it gets a new
+/// connection, so that connections also open while the workload runs.
+const KEPT_CONNECTION: (u32, u32) = (3, 4);
+
 /// The number of times that the check after the faults tries each of its
 /// steps.
 const CHECK_TRIES: usize = 60;
@@ -457,11 +462,15 @@ async fn run_transactions(
     Ok(())
 }
 
-/// Get the workload of the database, and give the connection of the session
-/// a random cache size and checkpoint threshold. Small values make cache
-/// spills and checkpoints happen far more often than the defaults would.
+/// Get the workload of the database, select the connection of the session,
+/// and give that connection a random cache size and checkpoint threshold.
+/// Small values make cache spills and checkpoints happen far more often than
+/// the defaults would.
 async fn start(session: &mut Session, rng: &mut CommandRng) -> Result<Workload, Stop> {
     let workload = session.describe().await?.ok_or(Stop::NotSetUp)?;
+    if rng.random_ratio(KEPT_CONNECTION.0, KEPT_CONNECTION.1) {
+        session.kept_connection(rng.random()).await?;
+    }
     let cache_size = rng.choose(&[10, 100, 1000, -2000]);
     let _ = session
         .execute(&format!("PRAGMA cache_size = {cache_size}"))
@@ -596,4 +605,53 @@ async fn end_transaction(session: &mut Session) -> Result<(), Stop> {
         let _ = session.execute("ROLLBACK").await?;
     }
     Ok(())
+}
+
+#[cfg(all(test, not(shuttle), not(antithesis)))]
+mod tests {
+    use super::{run, setup, Command};
+    use crate::opts::WorkloadOpts;
+    use crate::protocol::TxMode;
+    use crate::rng::CommandRng;
+    use crate::server::Server;
+    use crate::session::Session;
+
+    #[tokio::test]
+    async fn the_commands_of_the_workload_use_kept_connections_and_new_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("test.db").to_str().unwrap().to_string();
+        let server = Server::new(db_file.clone(), false).unwrap();
+        let mut rng = CommandRng::new(7);
+        let opts = WorkloadOpts {
+            fts: false,
+            triggers: false,
+            tx_mode: TxMode::SQLite,
+            vfs: None,
+            tables: Some(1),
+            busy_timeout: 5000,
+        };
+        let mut session = Session::local(&server, "setup");
+        setup(&mut session, &mut rng, &opts, None).await.unwrap();
+        session.close().await;
+
+        let commands = 40;
+        for _ in 0..commands {
+            let label = Command::Query.label(&mut rng);
+            let mut session = Session::local(&server, &label);
+            run(&Command::Query, &mut session, &mut rng, &label)
+                .await
+                .unwrap();
+            session.close().await;
+        }
+
+        let sql_log = std::fs::read_to_string(format!("{db_file}.sql")).unwrap();
+        let kept = sql_log
+            .matches("-- continue with a kept connection")
+            .count();
+        // A command that continues with a kept connection sees the state
+        // that an earlier command left in it. A command that gets a new
+        // connection makes the server open one while the workload runs.
+        assert!(kept > commands / 2, "{kept} of {commands} commands");
+        assert!(kept < commands - 1, "{kept} of {commands} commands");
+    }
 }

@@ -4,10 +4,16 @@
 //! session one database connection, runs the statements of the session on that
 //! connection, and rolls back the open transaction when the session ends.
 //!
+//! The server keeps the connection of a session that ends. A later session
+//! can continue with it, as a client of a connection pool does. Thus the
+//! state that one test command leaves in a connection is part of the test of
+//! the next command: the page cache, and what a statement that failed left
+//! behind.
+//!
 //! This file has no IPC. `tcp.rs` puts a TCP listener in front of the server,
 //! and the local mode calls the server directly.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -39,6 +45,11 @@ const SETUP_BUSY_TRIES: usize = 10;
 /// statement to the SQL log.
 const MAX_LOGGED_ROW_CHARS: usize = 200;
 
+/// The server keeps at most this number of connections of sessions that
+/// ended. Each connection has its own page cache, so the limit also limits
+/// the memory of the server.
+const MAX_KEPT_CONNECTIONS: usize = 8;
+
 /// Identifies a session of the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct SessionId(u64);
@@ -57,6 +68,7 @@ pub(crate) struct Server {
     /// connections of the sessions in the same order each time.
     sessions: Mutex<BTreeMap<SessionId, SessionState>>,
     next_session: AtomicU64,
+    next_connection: AtomicU64,
     /// The database handle holds a lock of the standard library while it
     /// makes a connection, and Shuttle cannot see that lock. If two tasks
     /// connect at the same time, the Shuttle run stops and does not continue.
@@ -77,20 +89,51 @@ struct Store {
     /// True while the database does not have the schema of the setup. The
     /// server makes the schema when it opens the database.
     schema_missing: bool,
+    /// The connections to `db` of the sessions that ended. The connection
+    /// that waited longest is first. A task that holds the read lock of the
+    /// store can change this queue. A task that needs this lock and the lock
+    /// of the sessions takes the lock of the sessions first.
+    kept: Mutex<VecDeque<NumberedConnection>>,
 }
 
 impl Store {
     fn workload(&self) -> Option<&Workload> {
         self.setup.as_ref().map(|setup| &setup.workload)
     }
+
+    /// Close the database, and the connections to it that the server keeps.
+    fn close(&mut self) {
+        self.kept.lock().unwrap().clear();
+        self.db = None;
+        // This is what triggers MVCC recovery
+        clear_database_registry();
+    }
 }
 
 struct SessionState {
-    label: String,
-    conn: Option<Connection>,
+    /// The name of the session in the SQL log, without its connection.
+    name: String,
+    conn: Option<NumberedConnection>,
     /// True if the server closed the database after the session got a
     /// connection. The next statement of the session fails one time.
     reset: bool,
+}
+
+impl SessionState {
+    /// Give the name of the session and of its connection in the SQL log.
+    fn label(&self) -> String {
+        match &self.conn {
+            Some(conn) => session_label(&self.name, conn.number),
+            None => self.name.clone(),
+        }
+    }
+}
+
+struct NumberedConnection {
+    conn: Connection,
+    /// The SQL log shows this number, so that a reader of the log sees which
+    /// sessions used the same connection.
+    number: u64,
 }
 
 impl Server {
@@ -119,12 +162,14 @@ impl Server {
                 // process. This process has an empty database, and it makes
                 // the schema again.
                 schema_missing: memory_io.is_some(),
+                kept: Mutex::new(VecDeque::new()),
                 setup,
                 db: None,
                 memory_io,
             }),
             sessions: Mutex::new(BTreeMap::new()),
             next_session: AtomicU64::new(0),
+            next_connection: AtomicU64::new(0),
             connecting: Mutex::new(()),
         }))
     }
@@ -135,7 +180,7 @@ impl Server {
         self.sessions.lock().unwrap().insert(
             id,
             SessionState {
-                label: format!("{}:{label}", id.0),
+                name: format!("{}:{label}", id.0),
                 conn: None,
                 reset: false,
             },
@@ -144,23 +189,39 @@ impl Server {
     }
 
     /// End a session. The server rolls back the open transaction of the
-    /// session, as a database server does when a client disconnects.
+    /// session, as a database server does when a client disconnects, and
+    /// keeps the connection for a later session.
     pub(crate) async fn close_session(&self, session: SessionId) {
-        let _store = self.gate.read().await;
+        // No request closes the database while this task holds the lock.
+        // Thus each connection that the server keeps is a connection to the
+        // open database.
+        let store = self.gate.read().await;
         let closed = self.sessions.lock().unwrap().remove(&session);
-        let Some(SessionState {
-            label,
-            conn: Some(conn),
-            ..
-        }) = closed
-        else {
+        let Some(closed) = closed else {
             return;
         };
-        if !conn.is_autocommit().unwrap_or(true) {
-            // The result does not matter: the connection goes away, and that
-            // rolls back the transaction too.
-            let _ = self.run(&label, &conn, "ROLLBACK", false).await;
+        let label = closed.label();
+        let Some(conn) = closed.conn else {
+            return;
+        };
+        if !conn.conn.is_autocommit().unwrap_or(true) {
+            let _ = self.run(&label, &conn.conn, "ROLLBACK", false).await;
         }
+        if !conn.conn.is_autocommit().unwrap_or(false) {
+            // The rollback failed. The connection goes away, and that rolls
+            // back the transaction too.
+            return;
+        }
+        let removed = {
+            let mut kept = store.kept.lock().unwrap();
+            kept.push_back(conn);
+            (kept.len() > MAX_KEPT_CONNECTIONS)
+                .then(|| kept.pop_front())
+                .flatten()
+        };
+        // The close of a connection can do IO, so it happens after the
+        // unlock.
+        drop(removed);
     }
 
     pub(crate) async fn handle(&self, session: SessionId, request: Request) -> Response {
@@ -168,6 +229,7 @@ impl Server {
             Request::Describe => self.describe().await,
             Request::Setup(setup) => self.setup(session, setup).await,
             Request::SwitchMode { tx_mode, vfs } => self.switch_mode(session, tx_mode, vfs).await,
+            Request::KeptConnection { choice } => self.kept_connection(session, choice).await,
             Request::Statement { sql, fetch, check } => {
                 self.statement(session, &sql, fetch, check.as_ref()).await
             }
@@ -337,6 +399,34 @@ impl Server {
         result
     }
 
+    /// Give the session one of the connections that the server keeps. If
+    /// the server keeps none, the session gets a new connection for its
+    /// first statement.
+    async fn kept_connection(&self, session: SessionId, choice: u64) -> Response {
+        // No request closes the database while this task holds the lock.
+        // Thus a session does not get a connection to a closed database.
+        let store = self.gate.read().await;
+        let label = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let entry = sessions
+                .get_mut(&session)
+                .expect("a request comes from an open session");
+            if entry.conn.is_some() || entry.reset {
+                return Response::Done;
+            }
+            let mut kept = store.kept.lock().unwrap();
+            if kept.is_empty() {
+                return Response::Done;
+            }
+            let index = (choice % kept.len() as u64) as usize;
+            entry.conn = kept.remove(index);
+            entry.label()
+        };
+        self.sql_logger
+            .log(&label, "-- continue with a kept connection", "OK");
+        Response::Done
+    }
+
     async fn statement(
         &self,
         session: SessionId,
@@ -396,14 +486,15 @@ impl Server {
         }
     }
 
-    /// Give the database connection of a session. A session gets its
-    /// connection when it runs its first statement.
+    /// Give the database connection of a session, and the name of the
+    /// session in the SQL log. A session that has no connection gets a new
+    /// one when it runs its first statement.
     async fn session_connection(
         &self,
         store: &Store,
         session: SessionId,
     ) -> Result<(String, Connection), SqlError> {
-        let label = {
+        let name = {
             let mut sessions = self.sessions.lock().unwrap();
             let entry = sessions
                 .get_mut(&session)
@@ -415,10 +506,12 @@ impl Server {
                 });
             }
             if let Some(conn) = &entry.conn {
-                return Ok((entry.label.clone(), conn.clone()));
+                return Ok((entry.label(), conn.conn.clone()));
             }
-            entry.label.clone()
+            entry.name.clone()
         };
+        let number = self.next_connection.fetch_add(1, Ordering::Relaxed);
+        let label = session_label(&name, number);
         let conn = self
             .connect(store, &label)
             .await
@@ -428,7 +521,10 @@ impl Server {
             .unwrap()
             .get_mut(&session)
             .expect("a request comes from an open session")
-            .conn = Some(conn.clone());
+            .conn = Some(NumberedConnection {
+            conn: conn.clone(),
+            number,
+        });
         Ok((label, conn))
     }
 
@@ -444,8 +540,7 @@ impl Server {
         self.open_database(store).await?;
         let prepared = self.prepare_database(store).await;
         if prepared.is_err() {
-            store.db = None;
-            clear_database_registry();
+            store.close();
         }
         prepared
     }
@@ -600,9 +695,7 @@ impl Server {
                 session.reset = true;
             }
         }
-        store.db = None;
-        // This is what triggers MVCC recovery
-        clear_database_registry();
+        store.close();
     }
 
     /// Save the setup, so that a new server process continues with the
@@ -616,6 +709,12 @@ impl Server {
             message: format!("the server cannot save the setup of the database: {error}"),
         })
     }
+}
+
+/// Give the name in the SQL log of a session that uses the connection with
+/// this number.
+fn session_label(name: &str, connection: u64) -> String {
+    format!("{name} conn:{connection}")
 }
 
 /// Give the IO object of `vfs` if that backend keeps its files in memory. If
@@ -870,6 +969,133 @@ mod session_tests {
     }
 
     #[tokio::test]
+    async fn a_session_continues_with_the_connection_of_an_earlier_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server_with_table(dir.path(), TxMode::SQLite, None, false).await;
+        let first = server.open_session("first");
+        // The cache size is a setting of one connection.
+        run(&server, first, "PRAGMA cache_size = 777")
+            .await
+            .unwrap();
+        server.close_session(first).await;
+
+        // A session that does not ask gets a new connection.
+        let second = server.open_session("second");
+        assert_ne!(cache_size(&server, second).await, 777);
+
+        let third = server.open_session("third");
+        let response = server
+            .handle(third, Request::KeptConnection { choice: 5 })
+            .await;
+        assert!(matches!(response, Response::Done), "{response:?}");
+        assert_eq!(cache_size(&server, third).await, 777);
+
+        // The server gave its only kept connection to the third session.
+        let fourth = server.open_session("fourth");
+        server
+            .handle(fourth, Request::KeptConnection { choice: 5 })
+            .await;
+        assert_ne!(cache_size(&server, fourth).await, 777);
+
+        let sql_log = std::fs::read_to_string(dir.path().join("test.db.sql")).unwrap();
+        // The log shows that the two sessions used the same connection.
+        assert!(sql_log.contains("[session:1:first conn:0]"), "{sql_log}");
+        assert!(sql_log.contains("[session:3:third conn:0]"), "{sql_log}");
+    }
+
+    #[tokio::test]
+    async fn a_kept_connection_has_no_open_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server_with_table(dir.path(), TxMode::SQLite, None, false).await;
+        let writer = server.open_session("writer");
+        run(&server, writer, "PRAGMA cache_size = 777")
+            .await
+            .unwrap();
+        run(&server, writer, "BEGIN").await.unwrap();
+        run(&server, writer, "INSERT INTO t (value) VALUES (1)")
+            .await
+            .unwrap();
+        server.close_session(writer).await;
+
+        let next = server.open_session("next");
+        server
+            .handle(next, Request::KeptConnection { choice: 0 })
+            .await;
+        assert_eq!(cache_size(&server, next).await, 777);
+        assert_eq!(values(&server, next).await, Vec::<Vec<Value>>::new());
+        // A connection that has an open transaction refuses this statement.
+        run(&server, next, "BEGIN").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_close_of_the_database_closes_the_kept_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server_with_table(dir.path(), TxMode::SQLite, None, false).await;
+        let first = server.open_session("first");
+        run(&server, first, "PRAGMA cache_size = 777")
+            .await
+            .unwrap();
+        server.close_session(first).await;
+        assert_eq!(kept_connections(&server).await, vec![0]);
+
+        let closer = server.open_session("closer");
+        let response = server.handle(closer, Request::Reopen).await;
+        assert!(matches!(response, Response::Done), "{response:?}");
+        assert_eq!(kept_connections(&server).await, Vec::<u64>::new());
+
+        let next = server.open_session("next");
+        server
+            .handle(next, Request::KeptConnection { choice: 0 })
+            .await;
+        assert_ne!(cache_size(&server, next).await, 777);
+    }
+
+    #[tokio::test]
+    async fn the_server_keeps_a_limited_number_of_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server_with_table(dir.path(), TxMode::SQLite, None, false).await;
+        let sessions: Vec<SessionId> = (0..super::MAX_KEPT_CONNECTIONS + 2)
+            .map(|number| server.open_session(&format!("session-{number}")))
+            .collect();
+        for session in &sessions {
+            run(&server, *session, "SELECT 1").await.unwrap();
+        }
+        for session in &sessions {
+            server.close_session(*session).await;
+        }
+
+        // The server closed the two connections that waited longest.
+        let newest: Vec<u64> = (2..sessions.len() as u64).collect();
+        assert_eq!(kept_connections(&server).await, newest);
+    }
+
+    #[tokio::test]
+    async fn a_session_selects_the_kept_connection_that_it_gets() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server_with_table(dir.path(), TxMode::SQLite, None, false).await;
+        let sessions: Vec<SessionId> = (0..3)
+            .map(|number| server.open_session(&format!("session-{number}")))
+            .collect();
+        for (session, cache_size) in sessions.iter().zip([700, 701, 702]) {
+            let sql = format!("PRAGMA cache_size = {cache_size}");
+            run(&server, *session, &sql).await.unwrap();
+        }
+        for session in &sessions {
+            server.close_session(*session).await;
+        }
+
+        // The choice is a position in the queue of the kept connections. A
+        // choice that is too large starts again at the first connection.
+        for (choice, cache_size_of_choice) in [(1, 701), (5, 702), (0, 700)] {
+            let session = server.open_session("next");
+            server
+                .handle(session, Request::KeptConnection { choice })
+                .await;
+            assert_eq!(cache_size(&server, session).await, cache_size_of_choice);
+        }
+    }
+
+    #[tokio::test]
     async fn a_reopen_ends_the_transactions_of_the_other_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let server = server_with_table(dir.path(), TxMode::SQLite, None, false).await;
@@ -1054,8 +1280,7 @@ mod session_tests {
         assert!(matches!(response, Response::Done), "{response:?}");
         server.close_session(session).await;
         let db_file = server.db_file.clone();
-        server.gate.write().await.db = None;
-        super::clear_database_registry();
+        server.gate.write().await.close();
         drop(server);
 
         let server = Server::new(db_file, true).unwrap();
@@ -1080,8 +1305,7 @@ mod session_tests {
             .unwrap();
         server.close_session(session).await;
         let db_file = server.db_file.clone();
-        server.gate.write().await.db = None;
-        super::clear_database_registry();
+        server.gate.write().await.close();
         drop(server);
 
         // The rows were in the memory of the first server. The new server
@@ -1164,14 +1388,28 @@ mod session_tests {
         let dir = tempfile::tempdir().unwrap();
         let server = server_with_table(dir.path(), TxMode::SQLite, None, false).await;
         let db_file = server.db_file.clone();
-        server.gate.write().await.db = None;
-        super::clear_database_registry();
+        server.gate.write().await.close();
         drop(server);
 
         let server = Server::new(db_file, false).unwrap();
         let session = server.open_session("reader");
         let response = server.handle(session, Request::Describe).await;
         assert!(matches!(response, Response::NotSetUp), "{response:?}");
+    }
+
+    /// Give the numbers of the connections that the server keeps.
+    async fn kept_connections(server: &Server) -> Vec<u64> {
+        let store = server.gate.read().await;
+        let kept = store.kept.lock().unwrap();
+        kept.iter().map(|conn| conn.number).collect()
+    }
+
+    async fn cache_size(server: &Server, session: SessionId) -> i64 {
+        let rows = run(server, session, "PRAGMA cache_size").await.unwrap();
+        match rows.as_slice() {
+            [row] => row[0].as_integer().unwrap(),
+            rows => panic!("the cache size has the rows {rows:?}"),
+        }
     }
 
     async fn values(server: &Server, session: SessionId) -> Vec<Vec<Value>> {

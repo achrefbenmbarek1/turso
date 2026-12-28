@@ -124,6 +124,11 @@ pub(crate) enum Request {
         tx_mode: TxMode,
         vfs: Option<String>,
     },
+    /// Continue with a database connection that an earlier session used, if
+    /// the server keeps one. Without this request, the session gets a new
+    /// connection for its first statement. `choice` selects one of the
+    /// connections that the server keeps.
+    KeptConnection { choice: u64 },
     /// Run one SQL statement on the database connection of the session. With
     /// `check`, the server examines the rows of a statement that completes.
     /// With `fetch`, the answer has the rows. Without it, the server reads
