@@ -105,7 +105,9 @@ pub(crate) struct Setup {
     pub(crate) ddl: Vec<String>,
 }
 
-/// The first line that a test command sends on a TCP connection.
+/// The first line that a test command sends on a TCP connection. A Shuttle
+/// build has no TCP transport.
+#[cfg(not(shuttle))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Hello {
     /// The name of the session in the SQL log of the server.
