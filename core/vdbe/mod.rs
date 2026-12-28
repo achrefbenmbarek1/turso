@@ -3968,26 +3968,18 @@ impl Program {
                     // independently of the main connection's transaction state.
                     // (e.g., UPDATE aux0.t SET ... only needs Read on main DB
                     // but holds a write lock on the attached pager.)
-                    match self.end_attached_write_txns(&connection, rollback)? {
-                        IOResult::Done(_) => {}
-                        IOResult::IO(io) => {
-                            program_state.commit_state = CommitState::CommittingAttached;
-                            return Ok(IOResult::IO(io));
-                        }
-                    }
+                    program_state.commit_state = CommitState::CommittingAttached;
+                    return_if_io!(self.end_attached_write_txns(&connection, rollback));
+                    program_state.commit_state = CommitState::Ready;
                     pager.end_read_tx();
                     self.end_attached_read_txns(&connection);
                     Ok(IOResult::Done(()))
                 }
                 TransactionState::None | TransactionState::Pending { .. } => {
                     connection.set_tx_state(TransactionState::None);
-                    match self.end_attached_write_txns(&connection, rollback)? {
-                        IOResult::Done(_) => {}
-                        IOResult::IO(io) => {
-                            program_state.commit_state = CommitState::CommittingAttached;
-                            return Ok(IOResult::IO(io));
-                        }
-                    }
+                    program_state.commit_state = CommitState::CommittingAttached;
+                    return_if_io!(self.end_attached_write_txns(&connection, rollback));
+                    program_state.commit_state = CommitState::Ready;
                     self.end_attached_read_txns(&connection);
                     Ok(IOResult::Done(()))
                 }
@@ -4179,6 +4171,9 @@ impl Program {
             self.end_attached_read_txns(connection);
             return Ok(IOResult::Done(()));
         }
+        // Set before the first call: a commit that fails at once must roll back
+        // like one that fails after it waited for I/O (see `can_autocommit_now`).
+        *commit_state = CommitState::Committing;
         let txn_finish_result = if !rollback {
             pager.commit_tx(connection, connection.get_sync_mode(), true)
         } else {
@@ -4201,7 +4196,6 @@ impl Program {
             }
             IOResult::IO(io) => {
                 tracing::trace!("Cacheflush IO");
-                *commit_state = CommitState::Committing;
                 return Ok(IOResult::IO(io));
             }
         }
@@ -4540,17 +4534,7 @@ impl Program {
 
             let can_autocommit_now = state.can_autocommit_now(connection, self_counted);
             let is_mvcc = state.mv_store(connection).is_some();
-            // A write statement whose commit fails is not counted as a writer
-            // any more. The WAL write transaction that has no writer is then
-            // the one it left, and its changes must roll back.
-            let left_by_failed_commit = !inside_explicit_transaction
-                && other_statements_active
-                && !is_mvcc
-                && connection.n_active_commits.load(Ordering::SeqCst) == 0
-                && !connection.is_writing()
-                && connection.holds_wal_write_txn();
             let changed_shared_mvcc_auto_txn = !can_autocommit_now
-                && !left_by_failed_commit
                 && state.auto_txn_cleanup == TxnCleanup::RollbackTxn
                 && state.n_change.load(Ordering::SeqCst) > 0;
             if changed_shared_mvcc_auto_txn {
@@ -4576,8 +4560,7 @@ impl Program {
                 } else {
                     other_statements_active
                 };
-            let ends_transaction =
-                (can_autocommit_now && !others_use_transaction) || left_by_failed_commit;
+            let ends_transaction = can_autocommit_now && !others_use_transaction;
             let must_rollback_tx_if_needed = ends_transaction || changed_shared_mvcc_auto_txn;
             if err.is_some() && !pager.is_checkpointing() {
                 // A FAIL error keeps the changes made before it, so it keeps
