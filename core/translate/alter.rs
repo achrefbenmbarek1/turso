@@ -5094,6 +5094,16 @@ impl crate::util::AstVisitor for RenameTableRefCheck<'_> {
         Ok(WalkControl::Continue)
     }
 
+    // As in SQLite, a CTE that no SELECT reads does not stop ALTER TABLE,
+    // also when it names a table that does not exist.
+    fn ctes_to_visit(&mut self, select: &ast::Select, with: &ast::With) -> Option<Vec<bool>> {
+        Some(crate::schema::view::read_ctes(
+            self.resolver.schema().ident_rules(),
+            select,
+            with,
+        ))
+    }
+
     fn table(&mut self, name: &ast::QualifiedName) -> Result<()> {
         if self.missing.is_some() {
             return Ok(());
@@ -5318,10 +5328,17 @@ impl DropColumnCheck<'_> {
         // the SELECTs around the SELECT of the WITH clause, as a subquery in
         // a FROM clause does.
         self.push_ctes(&select.with);
+        let read = crate::schema::view::read_ctes(
+            self.resolver.schema().ident_rules(),
+            select,
+            with_clause,
+        );
         let bad = with_clause
             .ctes
             .iter()
-            .try_fold(None, |bad, cte| match bad {
+            .zip(read)
+            .filter(|(_, read)| *read)
+            .try_fold(None, |bad, (cte, _)| match bad {
                 Some(bad) => Ok(Some(bad)),
                 None => self.select(&cte.select, outer_visible_columns),
             })
