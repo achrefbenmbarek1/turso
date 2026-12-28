@@ -4490,6 +4490,10 @@ impl Program {
         // Errors from nested statements are handled by the parent statement.
         if !connection.is_nested_stmt() && !self.is_trigger_subprogram() {
             state.pending_fresh_tx = None;
+            let inside_explicit_transaction = !connection.get_auto_commit();
+            let other_statements_active =
+                connection.n_active_root_statements.load(Ordering::SeqCst)
+                    > i32::from(self_counted);
             if !state.can_have_written() {
                 // The statement ended before it could write. It is no sibling
                 // writer that must keep the transaction.
@@ -4497,7 +4501,6 @@ impl Program {
             }
             let unfinished_statement_reset_or_drop =
                 err.is_none() && state.execution_state.is_running();
-            let inside_explicit_transaction = !connection.get_auto_commit();
             let unfinished_writer = state.can_have_written();
             if inside_explicit_transaction
                 && !unfinished_writer
@@ -4532,7 +4535,17 @@ impl Program {
 
             let can_autocommit_now = state.can_autocommit_now(connection, self_counted);
             let is_mvcc = state.mv_store(connection).is_some();
+            // A write statement whose commit fails is not counted as a writer
+            // any more. The WAL write transaction that has no writer is then
+            // the one it left, and its changes must roll back.
+            let left_by_failed_commit = !inside_explicit_transaction
+                && other_statements_active
+                && !is_mvcc
+                && connection.n_active_commits.load(Ordering::SeqCst) == 0
+                && !connection.is_writing()
+                && connection.holds_wal_write_txn();
             let changed_shared_mvcc_auto_txn = !can_autocommit_now
+                && !left_by_failed_commit
                 && state.auto_txn_cleanup == TxnCleanup::RollbackTxn
                 && state.n_change.load(Ordering::SeqCst) > 0;
             if changed_shared_mvcc_auto_txn {
@@ -4545,7 +4558,8 @@ impl Program {
                 // writer had no statement savepoint, so the only safe cleanup
                 // is rolling back the whole MVCC transaction.
             }
-            let must_rollback_tx_if_needed = can_autocommit_now || changed_shared_mvcc_auto_txn;
+            let must_rollback_tx_if_needed =
+                can_autocommit_now || left_by_failed_commit || changed_shared_mvcc_auto_txn;
             if err.is_some() && !pager.is_checkpointing() {
                 // A FAIL error keeps the changes made before it, so it keeps
                 // the statement savepoint. Every other error (and a forced

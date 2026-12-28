@@ -5526,6 +5526,17 @@ impl Connection {
         });
     }
 
+    /// Whether the main database or an attached one has an open WAL write
+    /// transaction.
+    pub(crate) fn holds_wal_write_txn(&self) -> bool {
+        (self.mv_store().is_none() && matches!(self.get_tx_state(), TransactionState::Write { .. }))
+            || self.with_all_attached_pagers_with_index(|pagers| {
+                pagers.iter().any(|(db_id, pager)| {
+                    self.mv_store_for_db(*db_id).is_none() && pager.holds_write_lock()
+                })
+            })
+    }
+
     /// Ends the write transactions that a statement opened and did not use,
     /// and keeps the read transactions, which other statements read in. The
     /// locks would otherwise stay until the last of those statements ends.
