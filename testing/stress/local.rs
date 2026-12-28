@@ -245,14 +245,31 @@ async fn run_in_session(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use clap::Subcommand;
 
     use super::{Command, PARALLEL_COMMANDS, SERIAL_COMMANDS};
 
-    /// The commands that the scheduler does not select. The local mode runs
-    /// the setup first and the check after the faults last. Only a server
-    /// process can stop itself, and a ping tests nothing.
-    const NOT_SCHEDULED: &[&str] = &["setup", "eventually-check", "crash-server", "ping"];
+    /// The commands that the scheduler does not select, and the scripts that
+    /// run them. The second part of a pair is the start of the path of the
+    /// scripts, from the directory of this crate. The local mode runs the
+    /// setup first and the check after the faults last. Only a server process
+    /// can stop itself, and a ping tests nothing.
+    const NOT_SCHEDULED: &[(&str, &str)] = &[
+        // Each variant of the test has one script.
+        ("setup", "../antithesis/stress/first_"),
+        (
+            "eventually-check",
+            "../antithesis/stress/eventually_check.sh",
+        ),
+        (
+            "crash-server",
+            "../antithesis/stress/parallel_driver_crash_server.sh",
+        ),
+        // The workload container waits for the server with this command.
+        ("ping", "docker-entrypoint.sh"),
+    ];
 
     #[test]
     fn each_test_command_is_in_one_list_of_the_scheduler() {
@@ -264,8 +281,11 @@ mod tests {
         let commands = Command::augment_subcommands(clap::Command::new("client"));
         for command in commands.get_subcommands() {
             let name = command.get_name();
-            let lists = scheduled.iter().filter(|listed| **listed == name).count()
-                + usize::from(NOT_SCHEDULED.contains(&name));
+            let lists = scheduled
+                .iter()
+                .chain(NOT_SCHEDULED.iter().map(|(command, _)| command))
+                .filter(|listed| **listed == name)
+                .count();
             assert_eq!(
                 lists, 1,
                 "the `{name}` command must be in exactly one of PARALLEL_COMMANDS, \
@@ -291,10 +311,55 @@ mod tests {
                     panic!("the `{name}` command needs the script {path}: {error}")
                 });
                 assert!(
-                    script.contains(&format!("turso_stress client {name}")),
+                    runs_command(&script, name),
                     "{path} must run the `{name}` command"
                 );
             }
         }
+    }
+
+    /// A command that the local mode does not schedule runs only if a script
+    /// runs it.
+    #[test]
+    fn each_command_that_is_not_scheduled_has_a_script() {
+        for (name, path_start) in NOT_SCHEDULED {
+            let path_start = Path::new(env!("CARGO_MANIFEST_DIR")).join(path_start);
+            let name_start = path_start.file_name().unwrap().to_str().unwrap();
+            let mut scripts = 0;
+            for entry in std::fs::read_dir(path_start.parent().unwrap()).unwrap() {
+                let path = entry.unwrap().path();
+                if !path
+                    .file_name()
+                    .is_some_and(|file| file.to_str().unwrap().starts_with(name_start))
+                {
+                    continue;
+                }
+                let script = std::fs::read_to_string(&path).unwrap();
+                assert!(
+                    runs_command(&script, name),
+                    "{} must run the `{name}` command",
+                    path.display()
+                );
+                scripts += 1;
+            }
+            assert!(
+                scripts > 0,
+                "the `{name}` command needs a script whose path starts with {}",
+                path_start.display()
+            );
+        }
+    }
+
+    /// True if a line of the script runs the test command `name`. Options of
+    /// the client can come before the name of the command.
+    fn runs_command(script: &str, name: &str) -> bool {
+        script.lines().any(|line| {
+            line.split_once("turso_stress client ")
+                .is_some_and(|(_, arguments)| {
+                    arguments
+                        .split_whitespace()
+                        .any(|argument| argument.trim_end_matches(';') == name)
+                })
+        })
     }
 }
