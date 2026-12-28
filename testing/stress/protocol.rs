@@ -141,7 +141,8 @@ pub(crate) enum Request {
     /// Close the database and forget it, so that the next statement opens the
     /// file again and recovers it.
     Reopen,
-    /// Close the database and run the integrity check of SQLite on its file.
+    /// Close the database and run the integrity check of SQLite on a copy of
+    /// its files.
     SqliteIntegrityCheck,
     /// Stop the server process immediately, without a close of the database.
     /// A server that stops gives no answer. A server that keeps its files in

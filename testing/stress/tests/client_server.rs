@@ -76,8 +76,16 @@ fn the_test_commands_run_on_a_server_process_that_stops_and_starts_again() {
     assert!(check.contains("stress_transaction_finished"), "{check}");
 
     let sql_log = std::fs::read_to_string(format!("{}.sql", db_file.display())).unwrap();
-    assert!(sql_log.contains("PRAGMA journal_mode = mvcc"), "{sql_log}");
-    assert!(sql_log.contains("PRAGMA journal_mode = wal"), "{sql_log}");
+    // The server changes the journal mode of the database one time for each
+    // setup, and not after a start. The check of SQLite changes the mode of
+    // its copy, and not the mode of the database.
+    let mode_changes = |mode: &str, session: &str| {
+        let line = format!("PRAGMA journal_mode = {mode}; -- [session:{session}] OK");
+        sql_log.matches(&line).count()
+    };
+    assert_eq!(mode_changes("mvcc", "server"), 1, "{sql_log}");
+    assert_eq!(mode_changes("wal", "server"), 1, "{sql_log}");
+    assert_eq!(mode_changes("wal", "copy"), 1, "{sql_log}");
     assert!(
         sql_log.contains("-- SQLite: PRAGMA integrity_check"),
         "{sql_log}"

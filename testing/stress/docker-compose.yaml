@@ -8,6 +8,9 @@ services:
     # The disk crash fault kills the container. After the restart, the server
     # opens the database again and recovers it.
     restart: always
+    # The server has no TMPDIR, so its temporary directory is not on the
+    # volume. The server copies the database there for each integrity check
+    # of SQLite. Thus no disk fault changes what SQLite reads.
     volumes:
       - stress-data:/var/lib/turso-stress
   limbo:

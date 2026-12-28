@@ -51,7 +51,7 @@ connections too.
 | `parallel_driver_*.sh` | Runs a random number of statements or transactions. Each command has a different bias: single statements, mixed transactions, transactions that only read, writes to a small set of rows, large values, nested savepoints, checkpoints, and the integrity check of Turso. |
 | `parallel_driver_crash_server.sh` | In one run of 20, stops the server process without a close of the database. A loop in the container starts the server again. Then the command runs the integrity check of Turso. |
 | `serial_driver_reopen.sh` | Closes the database and removes it from the registry of Turso. The next statement opens the file again and recovers it. |
-| `serial_driver_sqlite_integrity_check.sh` | Closes the database and runs the integrity check of SQLite on the file. SQLite cannot read the MVCC mode, so a database in MVCC mode changes to WAL mode for the check. The next statement changes it back. |
+| `serial_driver_sqlite_integrity_check.sh` | Closes the database, copies its files to the temporary directory of the server, and runs the integrity check of SQLite on the copy. SQLite cannot read the MVCC mode. Thus Turso first changes a copy in MVCC mode to WAL mode. The database of the test keeps its files and its journal mode. |
 | `eventually_check.sh` | Runs after the faults stop. Makes sure that a write commits, then runs the integrity checks of Turso and SQLite. |
 
 To add a variant, add a `first_` file. To add a test command, do these steps:
@@ -145,6 +145,9 @@ The `stress` template handles the faults in this way:
   result.
 - After a crash fault, the `stress-server` container starts again, and the server recovers the database.
 - `eventually_check.sh` runs after the faults stop. An I/O error in this command is a failure.
+- The `stress-server` container does not set `TMPDIR`, so the temporary directory of the server is not on the
+  volume. The server copies the files of the database there for each integrity check of SQLite. Thus no disk fault
+  changes what SQLite reads, and SQLite does not write to the files of the test.
 - The server sets `PRAGMA data_sync_retry = 1`, as the stress tool did before the `stress` template. With this
   setting, a failed fsync does not stop Turso. With the fsyncgate fault, the next fsync succeeds while the data is not
   on the disk. Thus a run can report damage that is not a Turso bug.
@@ -206,7 +209,11 @@ INSERT INTO t (x) VALUES (1); -- [session:12:hot-rows-0f3a9c61d2e4b7a8 conn:5] O
 ```
 
 A session is one run of a test command. `conn:5` is the database connection that ran the statement. Two sessions
-that have the same number used the same connection, one after the other. Sometimes it's
+that have the same number used the same connection, one after the other. The session `copy` has the statements that
+Turso runs on the copy of the database for SQLite.
+
+A database in MVCC mode stays in MVCC mode, and `sqlite3` cannot read it. To read it with `sqlite3`, change a copy
+to WAL mode with `tursodb` and `PRAGMA journal_mode = wal`. Sometimes it's
 enough to feed the SQL to Turso to reproduce the issue: redirect the file to `cargo run`, using the same VFS as the
 test. One connection then runs the statements of all the sessions. To get the statements of one session or of one
 connection only, filter the lines with `grep`.

@@ -33,6 +33,10 @@ use crate::sql_logging::SqlLogger;
 /// itself.
 const SERVER_LABEL: &str = "server";
 
+/// The session name in the SQL log of the statements that the server runs on
+/// the copy of the database that SQLite examines.
+const COPY_LABEL: &str = "copy";
+
 /// The server gives at most this number of rows to a request that fetches
 /// rows. The server reads the other rows and discards them.
 const MAX_FETCHED_ROWS: usize = 1000;
@@ -361,23 +365,21 @@ impl Server {
                 "Miri cannot run SQLite".to_string(),
             ));
         }
+        // Turso writes no file of a closed database. Thus the copy has all
+        // of each transaction that committed.
         self.close_database(&mut store, session);
-        if workload.tx_mode == TxMode::Concurrent {
-            // SQLite cannot read the MVCC log. The switch to WAL moves the
-            // log into the database file.
-            if let Err(error) = self.switch_file_to_wal(&mut store, session).await {
-                return Response::Failed(sql_error(&error));
-            }
-        }
-        let rows = sqlite_integrity_check(Path::new(&self.db_file));
+        let rows = match tempfile::tempdir() {
+            Ok(dir) => match self.copy_for_sqlite(&workload, dir.path()).await {
+                Ok(copy) => sqlite_integrity_check(&copy),
+                Err(error) => return Response::Failed(error),
+            },
+            Err(error) => return Response::Failed(copy_error(&error)),
+        };
         self.sql_logger.log(
             SERVER_LABEL,
-            "-- SQLite: PRAGMA integrity_check",
+            "-- SQLite: PRAGMA integrity_check of a copy",
             &format!("{rows:?}"),
         );
-        // The database stays closed, so that the file stays as SQLite read
-        // it. The next statement opens the database, and gives the file the
-        // journal mode of the workload again.
         match rows {
             Ok(rows) => match checks::sqlite_integrity(&rows) {
                 Ok(()) => Response::SqliteCheck(SqliteCheck::Passed),
@@ -390,13 +392,53 @@ impl Server {
         }
     }
 
-    async fn switch_file_to_wal(&self, store: &mut Store, session: SessionId) -> turso::Result<()> {
-        self.open_database(store).await?;
-        let conn = self.connect(store, SERVER_LABEL).await?;
-        let result = self.align_journal_mode(&conn, TxMode::SQLite).await;
-        drop(conn);
-        self.close_database(store, session);
-        result
+    /// Make a copy of the files of the closed database in `dir` that SQLite
+    /// can read, and give the path of the copy.
+    ///
+    /// SQLite gets a copy for these reasons:
+    ///
+    /// - SQLite makes a checkpoint when it closes a database, and it cannot
+    ///   read the MVCC log. A check must not change the database that it
+    ///   examines, and a change of the journal mode is a large change.
+    /// - A disk fault of Antithesis makes a read of SQLite fail, and SQLite
+    ///   then reports damage. The faults are only on the volume of the
+    ///   database, and the temporary directory is not on that volume. Thus
+    ///   damage that SQLite reports is in the bytes of the files.
+    async fn copy_for_sqlite(&self, workload: &Workload, dir: &Path) -> Result<PathBuf, SqlError> {
+        let copy = dir.join("copy.db");
+        copy_database_files(Path::new(&self.db_file), &copy).map_err(|error| copy_error(&error))?;
+        if workload.tx_mode == TxMode::Concurrent {
+            // Turso moves the MVCC log into the database file when it
+            // changes the journal mode to WAL.
+            let switched = self.switch_copy_to_wal(&copy, workload).await;
+            // The registry of the engine keeps a database that closes.
+            clear_database_registry();
+            switched.map_err(|error| sql_error(&error))?;
+        }
+        Ok(copy)
+    }
+
+    async fn switch_copy_to_wal(&self, copy: &Path, workload: &Workload) -> turso::Result<()> {
+        let path = copy
+            .to_str()
+            .expect("the path of the temporary directory is UTF-8 text");
+        let mut builder = Builder::new_local(path);
+        if let Some(vfs) = &workload.vfs {
+            builder = builder.with_io(vfs.clone());
+        }
+        let opened = builder.build().await;
+        self.sql_logger
+            .log_result(COPY_LABEL, "-- open the copy of the database", &opened);
+        if let Err(error) = &opened {
+            assert_not_engine_bug(COPY_LABEL, "open the copy of the database", error);
+        }
+        let db = opened?;
+        let conn = {
+            let _connecting = self.connecting.lock().unwrap();
+            db.connect()?
+        };
+        self.align_journal_mode(COPY_LABEL, &conn, TxMode::SQLite)
+            .await
     }
 
     /// Give the session one of the connections that the server keeps. If
@@ -531,8 +573,7 @@ impl Server {
     /// Open the database if it is closed. Make its schema if the database
     /// does not have it, and give the file the journal mode of the workload
     /// if it has a different one. The modes differ after a change of the
-    /// workload, and after the integrity check of SQLite, which needs the
-    /// file in WAL mode.
+    /// workload.
     async fn ensure_open(&self, store: &mut Store) -> turso::Result<()> {
         if store.db.is_some() {
             return Ok(());
@@ -579,7 +620,7 @@ impl Server {
             self.create_schema(&conn, setup).await?;
             store.schema_missing = false;
         }
-        self.align_journal_mode(&conn, tx_mode).await
+        self.align_journal_mode(SERVER_LABEL, &conn, tx_mode).await
     }
 
     async fn create_schema(&self, conn: &Connection, setup: &Setup) -> turso::Result<()> {
@@ -622,16 +663,19 @@ impl Server {
         Ok(conn)
     }
 
-    async fn align_journal_mode(&self, conn: &Connection, tx_mode: TxMode) -> turso::Result<()> {
+    async fn align_journal_mode(
+        &self,
+        label: &str,
+        conn: &Connection,
+        tx_mode: TxMode,
+    ) -> turso::Result<()> {
         let wanted = tx_mode.journal_mode();
-        let current = self
-            .run(SERVER_LABEL, conn, "PRAGMA journal_mode", true)
-            .await?;
+        let current = self.run(label, conn, "PRAGMA journal_mode", true).await?;
         if journal_mode_is(&current, wanted) {
             return Ok(());
         }
         let sql = format!("PRAGMA journal_mode = {wanted}");
-        let changed = self.run(SERVER_LABEL, conn, &sql, true).await?;
+        let changed = self.run(label, conn, &sql, true).await?;
         if journal_mode_is(&changed, wanted) {
             Ok(())
         } else {
@@ -768,6 +812,42 @@ fn is_engine_bug(error: &turso::Error) -> bool {
     }
 }
 
+fn copy_error(error: &std::io::Error) -> SqlError {
+    SqlError {
+        kind: ErrorKind::Storage,
+        message: format!("the server cannot copy the database for SQLite: {error}"),
+    }
+}
+
+/// Copy the file of a database to `copy`, with the two files that have the
+/// newest transactions of a database that did not close with a checkpoint.
+fn copy_database_files(db_path: &Path, copy: &Path) -> std::io::Result<()> {
+    std::fs::copy(db_path, copy)?;
+    for path_of in [wal_path, mvcc_log_path] {
+        match std::fs::copy(path_of(db_path), path_of(copy)) {
+            // A database in WAL mode has no MVCC log, and a new database has
+            // no WAL.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            result => {
+                result?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn wal_path(db_path: &Path) -> PathBuf {
+    let mut path = db_path.as_os_str().to_owned();
+    path.push("-wal");
+    PathBuf::from(path)
+}
+
+/// Give the path that `open_mv_store` of the engine gives to the MVCC log of
+/// a database.
+fn mvcc_log_path(db_path: &Path) -> PathBuf {
+    db_path.with_extension("db-log")
+}
+
 fn sqlite_error_kind(error: &rusqlite::Error) -> ErrorKind {
     use rusqlite::ErrorCode;
 
@@ -782,18 +862,16 @@ fn sqlite_error_kind(error: &rusqlite::Error) -> ErrorKind {
     }
 }
 
-fn sqlite_integrity_check(db_path: &Path) -> Result<Vec<String>, rusqlite::Error> {
+/// The rows of the integrity check of SQLite, or the error of the check.
+type SqliteRows = Result<Vec<String>, rusqlite::Error>;
+
+fn sqlite_integrity_check(db_path: &Path) -> SqliteRows {
     // Without this flag, SQLite makes an empty database if the file is not
     // there, and the check of an empty database passes.
     let conn = rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
-    // With this mode, SQLite keeps the index of the WAL in its own memory.
-    // Without it, SQLite maps a shared memory file, and a file system that
-    // injects faults can refuse to map a file. The server closed the
-    // database, so no other connection reads the file.
-    conn.query_row("PRAGMA locking_mode = EXCLUSIVE", (), |_| Ok(()))?;
     let mut stmt = conn.prepare("SELECT * FROM pragma_integrity_check;")?;
     let rows = stmt.query_map((), |row| row.get(0))?;
     rows.collect()
@@ -869,6 +947,52 @@ mod tests {
         assert!(!is_engine_bug(&turso::Error::Error(
             "Transaction error: cannot start a transaction within a transaction".into()
         )));
+    }
+}
+
+#[cfg(all(test, not(shuttle)))]
+mod copy_tests {
+    use super::{copy_database_files, mvcc_log_path, wal_path};
+
+    #[test]
+    fn the_copy_has_the_database_its_wal_and_its_mvcc_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("test.db");
+        std::fs::write(&db_file, b"database").unwrap();
+        std::fs::write(dir.path().join("test.db-wal"), b"wal").unwrap();
+        std::fs::write(dir.path().join("test.db-log"), b"log").unwrap();
+        let copy = dir.path().join("copy.db");
+
+        copy_database_files(&db_file, &copy).unwrap();
+
+        assert_eq!(std::fs::read(&copy).unwrap(), b"database");
+        assert_eq!(std::fs::read(wal_path(&copy)).unwrap(), b"wal");
+        assert_eq!(std::fs::read(mvcc_log_path(&copy)).unwrap(), b"log");
+        assert_eq!(wal_path(&copy), dir.path().join("copy.db-wal"));
+        assert_eq!(mvcc_log_path(&copy), dir.path().join("copy.db-log"));
+    }
+
+    #[test]
+    fn a_database_without_a_wal_and_a_log_has_a_copy_without_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("test.db");
+        std::fs::write(&db_file, b"database").unwrap();
+        let copy = dir.path().join("copy.db");
+
+        copy_database_files(&db_file, &copy).unwrap();
+
+        assert_eq!(std::fs::read(&copy).unwrap(), b"database");
+        assert!(!wal_path(&copy).exists());
+        assert!(!mvcc_log_path(&copy).exists());
+    }
+
+    #[test]
+    fn a_copy_of_a_database_that_is_not_there_is_an_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let copied = copy_database_files(&dir.path().join("test.db"), &dir.path().join("copy.db"));
+
+        assert_eq!(copied.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 }
 
@@ -1207,16 +1331,12 @@ mod session_tests {
             "{response:?}"
         );
 
-        // The file stays as SQLite read it. Thus a person can examine a
-        // database that fails the check, or the database of a completed run.
-        let sqlite = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
-        let count: i64 = sqlite
-            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 1);
-        drop(sqlite);
-
-        // The next statement gives the database its MVCC mode again.
+        let sql_log = std::fs::read_to_string(dir.path().join("test.db.sql")).unwrap();
+        assert!(
+            sql_log.contains("PRAGMA journal_mode = wal; -- [session:copy] OK"),
+            "{sql_log}"
+        );
+        // The database of the workload stays in MVCC mode.
         assert_eq!(
             run(&server, session, "PRAGMA journal_mode").await.unwrap(),
             vec![vec![Value::Text("mvcc".to_string())]]
@@ -1227,30 +1347,73 @@ mod session_tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn the_sqlite_check_opens_no_shared_memory_file() {
+    async fn the_copy_for_sqlite_has_the_rows_of_the_mvcc_log() {
         let dir = tempfile::tempdir().unwrap();
-        let server = server_with_table(dir.path(), TxMode::SQLite, None, false).await;
+        let server = server_with_table(dir.path(), TxMode::Concurrent, None, false).await;
         let session = server.open_session("writer");
-        run(&server, session, "INSERT INTO t (value) VALUES (1)")
+        run(&server, session, "INSERT INTO t (value) VALUES (7)")
             .await
             .unwrap();
-        // SQLite refuses to open a shared memory file that is a symbolic
-        // link.
-        let shm = dir.path().join("test.db-shm");
-        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &shm).unwrap();
+        let workload = {
+            let mut store = server.gate.write().await;
+            server.close_database(&mut store, session);
+            store.workload().cloned().unwrap()
+        };
+        // The row is only in the MVCC log, because no checkpoint ran.
+        let log = std::fs::metadata(dir.path().join("test.db-log")).unwrap();
+        assert!(log.len() > 0);
+        let copies = tempfile::tempdir().unwrap();
 
-        let response = server.handle(session, Request::SqliteIntegrityCheck).await;
+        let copy = server
+            .copy_for_sqlite(&workload, copies.path())
+            .await
+            .unwrap();
 
-        assert!(
-            matches!(response, Response::SqliteCheck(SqliteCheck::Passed)),
-            "{response:?}"
-        );
+        let sqlite = rusqlite::Connection::open(copy).unwrap();
+        let value: i64 = sqlite
+            .query_row("SELECT value FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, 7);
     }
 
     #[tokio::test]
-    async fn a_file_that_sqlite_cannot_open_is_a_storage_error() {
+    async fn the_sqlite_check_does_not_change_the_files_of_the_database() {
+        for tx_mode in [TxMode::SQLite, TxMode::Concurrent] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = server_with_table(dir.path(), tx_mode, None, false).await;
+            let session = server.open_session("writer");
+            run(&server, session, "INSERT INTO t (value) VALUES (1)")
+                .await
+                .unwrap();
+            // Turso writes no file of a closed database, so each change
+            // after this close is a change that the check made.
+            {
+                let mut store = server.gate.write().await;
+                server.close_database(&mut store, session);
+            }
+            let before = database_files(dir.path());
+
+            let response = server.handle(session, Request::SqliteIntegrityCheck).await;
+
+            assert!(
+                matches!(response, Response::SqliteCheck(SqliteCheck::Passed)),
+                "{tx_mode:?}: {response:?}"
+            );
+            let after = database_files(dir.path());
+            for ((name, before), (_, after)) in before.iter().zip(&after) {
+                assert!(
+                    before == after,
+                    "{tx_mode:?}: the check changed {name}: {:?} bytes before, {:?} bytes after",
+                    before.as_ref().map(Vec::len),
+                    after.as_ref().map(Vec::len)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_that_the_server_cannot_copy_is_a_storage_error() {
         let dir = tempfile::tempdir().unwrap();
         let server = server_with_table(dir.path(), TxMode::SQLite, None, false).await;
         let session = server.open_session("check");
@@ -1258,12 +1421,56 @@ mod session_tests {
 
         let response = server.handle(session, Request::SqliteIntegrityCheck).await;
 
-        // An injected IO error gives the same error as a file that is not
-        // there. Thus only the check after the faults reports it.
+        // An injected IO error stops the copy as a file that is not there
+        // does. Thus only the check after the faults reports it.
         let Response::Failed(error) = response else {
             panic!("the check gave {response:?}");
         };
         assert_eq!(error.kind, ErrorKind::Storage, "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn the_sqlite_check_reports_damage_in_the_bytes_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server_with_table(dir.path(), TxMode::SQLite, None, false).await;
+        let session = server.open_session("check");
+        run(
+            &server,
+            session,
+            "INSERT INTO t (value) SELECT value FROM generate_series(1, 2000)",
+        )
+        .await
+        .unwrap();
+        // A checkpoint in this mode removes the frames of the WAL, so the
+        // file of the database has all the pages.
+        run(&server, session, "PRAGMA wal_checkpoint(TRUNCATE)")
+            .await
+            .unwrap();
+        let response = server.handle(session, Request::Reopen).await;
+        assert!(matches!(response, Response::Done), "{response:?}");
+
+        // Fill each page after the first two pages with bytes that are not a
+        // page of a database.
+        let db_file = dir.path().join("test.db");
+        let mut bytes = std::fs::read(&db_file).unwrap();
+        assert!(bytes.len() > 4 * 4096, "{} bytes", bytes.len());
+        bytes[2 * 4096..].fill(0xAB);
+        std::fs::write(&db_file, bytes).unwrap();
+
+        let response = server.handle(session, Request::SqliteIntegrityCheck).await;
+
+        assert!(
+            matches!(response, Response::CheckFailed(_) | Response::Failed(_)),
+            "{response:?}"
+        );
+        if let Response::Failed(error) = &response {
+            assert_eq!(error.kind, ErrorKind::Other, "{error:?}");
+        }
+        let sql_log = std::fs::read_to_string(dir.path().join("test.db.sql")).unwrap();
+        assert!(
+            sql_log.contains("-- SQLite: PRAGMA integrity_check of a copy"),
+            "{sql_log}"
+        );
     }
 
     #[tokio::test]
@@ -1433,6 +1640,15 @@ mod session_tests {
             Response::Statement(outcome) => outcome.result.map_err(|error| error.kind),
             response => panic!("a statement gave {response:?}"),
         }
+    }
+
+    /// Give the contents of the database file, of its WAL and of its MVCC
+    /// log. A file that is not there has no contents.
+    fn database_files(dir: &Path) -> Vec<(&'static str, Option<Vec<u8>>)> {
+        ["test.db", "test.db-wal", "test.db-log"]
+            .into_iter()
+            .map(|name| (name, std::fs::read(dir.join(name)).ok()))
+            .collect()
     }
 
     /// Make a server that has a database with the table `t`.

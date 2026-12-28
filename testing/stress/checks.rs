@@ -19,10 +19,10 @@ pub(crate) fn examine(check: &Check, tx_mode: TxMode, rows: &[Vec<Value>]) -> Re
 
 /// Examine the rows of the integrity check of SQLite.
 pub(crate) fn sqlite_integrity(rows: &[String]) -> Result<(), String> {
-    let ok = rows
+    let passed = rows
         .first()
         .is_some_and(|row| row.eq_ignore_ascii_case("ok"));
-    if !ok {
+    if !passed {
         turso_macros::turso_soft_unreachable!("SQLite integrity check failed", { "rows": rows });
         return Err(format!("the integrity check of SQLite failed: {rows:?}"));
     }
