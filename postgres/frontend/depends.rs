@@ -47,7 +47,8 @@
 
 use turso_core::schema::{Column, Schema};
 use turso_core::{
-    ast, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, Result, Value,
+    ast, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, RemovalScope,
+    Result, Value,
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgNamespace, PgOperator, PgPolicy,
@@ -807,14 +808,37 @@ pub(crate) fn refuse_drop_of_used_relation(
         target.column_number = Some(class.columns.number(position));
     }
     let mut dependents = state.depends.dependents(&[target]);
-    if let Some(scope) = conn.removal_scope() {
-        dependents.normal.retain(|(object, _)| {
-            !object_relation(state, *object)
-                .is_some_and(|class| scope.removes(class.relnamespace, &class.relname))
-        });
-    }
+    ignore_objects_of_removal_scope(conn, state, &mut dependents)?;
     // A DROP of several relations turns this error into its own.
     refuse_drop_with_dependents(conn, state, &[target], &dependents)
+}
+
+/// Takes the objects that the running statement removes too out of `dependents`, because they do
+/// not stop the removal. Example: DROP SCHEMA ... CASCADE drops a table before a domain of the same
+/// schema whose default uses the sequence of the table.
+pub(crate) fn ignore_objects_of_removal_scope(
+    conn: &Connection,
+    state: &SchemaState,
+    dependents: &mut Dependents,
+) -> Result<()> {
+    let Some(scope) = conn.removal_scope() else {
+        return Ok(());
+    };
+    let mut remaining = Vec::new();
+    for (object, referenced) in std::mem::take(&mut dependents.normal) {
+        let removed = match &scope {
+            RemovalScope::Namespace(namespace) => {
+                object_namespace_oid(state, object)? == crate::namespace::namespace_oid(*namespace)
+            }
+            RemovalScope::Relations(_) => object_relation(state, object)
+                .is_some_and(|class| scope.removes(class.relnamespace, &class.relname)),
+        };
+        if !removed {
+            remaining.push((object, referenced));
+        }
+    }
+    dependents.normal = remaining;
+    Ok(())
 }
 
 /// The table or view that `object` is a part of, or None when it is not a
