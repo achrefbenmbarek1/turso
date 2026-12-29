@@ -267,6 +267,9 @@ impl Server {
             return Response::Done;
         }
         eprintln!("the stress server stops because a test command asked for it");
+        // If this property never holds in a run, no test command stopped a
+        // server process, for example because each process was too new.
+        turso_macros::turso_assert_reachable!("a test command stops the stress server process");
         // An exit runs no destructor of Rust, so the files stay as a process
         // that the system kills leaves them. An abort does the same, but it
         // can also write a core file.
