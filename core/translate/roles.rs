@@ -75,6 +75,14 @@ pub(super) fn check_statement_privileges(
             Action::CreateTemporary,
             Object::Database(MAIN_SCHEMA_NAME.to_string()),
         ),
+        // PostgreSQL reports some errors before the missing privilege, such as an error of the
+        // query or of the sequence options. translate_create_table and translate_create_sequence
+        // check the privilege after them.
+        ast::Stmt::CreateTable {
+            body: ast::CreateTableBody::AsSelect(_),
+            ..
+        }
+        | ast::Stmt::CreateSequence { .. } => return Ok(()),
         ast::Stmt::CreateTable { tbl_name, .. } => {
             return check_create_in_schema(resolver, tbl_name)
         }
@@ -84,9 +92,6 @@ pub(super) fn check_statement_privileges(
         }
         ast::Stmt::CreateVirtualTable(create) => {
             return check_create_in_schema(resolver, &create.tbl_name)
-        }
-        ast::Stmt::CreateSequence { seq_name, .. } => {
-            return check_create_in_schema(resolver, seq_name)
         }
         ast::Stmt::CreateFunction { name, .. } => return check_create_in_schema(resolver, name),
         // Only the owner may drop a function. The dialect, which keeps the
