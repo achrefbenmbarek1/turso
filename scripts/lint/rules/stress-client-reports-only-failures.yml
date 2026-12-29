@@ -7,15 +7,21 @@
 # Antithesis property "Logging output was limited".
 #
 # The server is one process until a fault or a test command stops it, so it
-# reports the properties. testing/stress/server.rs and
-# testing/stress/checks.rs are the code that only the server runs.
+# reports the properties. Only the server runs testing/stress/server.rs and
+# testing/stress/checks.rs, so the rule does not examine them. The rule
+# examines testing/stress/tcp.rs, because a client process runs a part of it.
 #
-# turso_assert_unreachable! and turso_soft_unreachable! stay permitted,
-# because they report only on the path that shows a failure.
+# turso_assert_unreachable!, turso_soft_unreachable! and the
+# assert_unreachable! of the Antithesis SDK stay permitted, because they
+# report only on the path that shows a failure.
+#
+# The rule does not see an assertion in the arguments of a different macro,
+# for example tokio::select!, a macro that an import gives a different name,
+# or a call of antithesis_init().
 id: stress-client-reports-only-failures
 language: rust
 severity: error
-message: "Let the server report this property: add a variant to Check in testing/stress/protocol.rs and examine it in testing/stress/checks.rs. In a test command, use only turso_assert_unreachable! on a path that shows a failure."
+message: "Let the server report this property: add a variant to Check in testing/stress/protocol.rs and examine it in testing/stress/checks.rs. In a test command, use only turso_assert_unreachable! or turso_soft_unreachable! on a path that shows a failure."
 files:
   - testing/stress/**/*.rs
 ignores:

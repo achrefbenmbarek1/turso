@@ -140,8 +140,8 @@ pub(crate) enum Request {
         fetch: bool,
         check: Option<Check>,
     },
-    /// Close the database and forget it, so that the next statement opens the
-    /// file again and recovers it.
+    /// Close the database, forget it, and open the file again. The open
+    /// recovers the database.
     Reopen,
     /// Close the database and run the integrity check of SQLite on a copy of
     /// its files.

@@ -17,8 +17,8 @@ services:
     image: us-central1-docker.pkg.dev/molten-verve-216720/turso-repository/limbo-workload:antithesis-latest
     environment:
       SANDBOX: "composed"
-      # The local mode of turso_stress and `mktemp --tmpdir` create the
-      # databases in TMPDIR.
+      # Turso creates its temporary files in TMPDIR, for example the files
+      # of a sort that does not fit in memory.
       TMPDIR: /data
       TURSO_STRESS_SERVER: "stress-server:7878"
     # The test templates that open a database by a relative path create it here.

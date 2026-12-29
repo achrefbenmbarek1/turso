@@ -50,7 +50,7 @@ connections too.
 | `first_*.sh` | Creates the database. Antithesis runs exactly one `first_` command in a timeline, so each file is one variant of the test: a journal mode, an IO backend, or the FTS workload. |
 | `parallel_driver_*.sh` | Runs a random number of statements or transactions. Each command has a different bias: single statements, mixed transactions, transactions that only read, writes to a small set of rows, large values, nested savepoints, checkpoints, and the integrity check of Turso. |
 | `parallel_driver_crash_server.sh` | In one run of 20, asks the server process to stop without a close of the database. The server stops only if it started at least 2 minutes ago. A loop in the container starts the server again. Then the command runs the integrity check of Turso. |
-| `serial_driver_reopen.sh` | Closes the database and removes it from the registry of Turso. The next statement opens the file again and recovers it. |
+| `serial_driver_reopen.sh` | Closes the database, removes it from the registry of Turso, and opens the file again. The open recovers the database. |
 | `serial_driver_sqlite_integrity_check.sh` | Closes the database, copies its files to the temporary directory of the server, and runs the integrity check of SQLite on the copy. SQLite cannot read the MVCC mode. Thus Turso first changes a copy in MVCC mode to WAL mode. The database of the test keeps its files and its journal mode. |
 | `eventually_check.sh` | Runs after the faults stop. Makes sure that a write commits, then runs the integrity checks of Turso and SQLite. |
 
@@ -89,6 +89,9 @@ The loop gives the exit status of the server to the next server process. The sta
 A process that a signal stops reports nothing. Thus the next server process reports the property
 `a signal stopped the stress server process`. Examples are SIGSEGV, and SIGABRT after a stack overflow. The signals
 SIGHUP, SIGINT, SIGQUIT, SIGKILL and SIGTERM are not a failure, because they come from outside of the server.
+SIGKILL is also the signal of the system when the container has no more memory. A database in memory grows for the
+full timeline, so such a stop is not always a bug of Turso. As a result, no property shows a server that uses too
+much memory.
 
 ### Assertions
 
@@ -111,14 +114,18 @@ to. Together, that is about 0.5 MB for each server process. The template limits 
   less than 30 seconds. It halves the pause, down to 0.2 seconds, after a longer run. Thus the server starts less
   than 250 times in one hour.
 
+The name of a property in the report starts with the path of the source file in brackets, because the assertion
+macros of Turso add it.
+
 To add a property that a command examines, do these steps:
 
 1. Add a variant to `Check` in `testing/stress/protocol.rs`.
 2. Examine the rows of the statement in `testing/stress/checks.rs`.
 3. Send the statement with `Session::check` in the command.
 
-A test command can use `turso_assert_unreachable!` on a path that shows a failure. `scripts/lint/run.sh` refuses the
-other assertion macros in the code of the commands.
+A test command can use `turso_assert_unreachable!` and `turso_soft_unreachable!` on a path that shows a failure.
+`scripts/lint/run.sh` refuses the other assertion macros in the code of the commands. The rule examines the files
+that only a client process runs. It does not see an assertion in the arguments of a different macro.
 
 ### Transactions That Hang
 
@@ -126,10 +133,15 @@ Each transaction writes a `stress_transaction_started` message when it starts an
 message when it ends. The two messages have the same `id`. To find a transaction that hangs, search the events of a
 run for an `id` that has a started message and no finished message.
 
+Antithesis stops the commands that run when a timeline ends, and before `eventually_check.sh`. A fault can also stop
+the workload container. Such a command writes no finished message, and the server rolls back its transaction. Thus
+a started message with no finished message shows a transaction that hangs only if its command continued to run.
+
 ### Running the Stress Test Locally
 
 `thesis` cannot run this template, because the commands need a server process. Use the local mode of `turso_stress`.
-It runs the same test commands in one process, with a scheduler that does the job of Test Composer:
+It runs the test commands in one process, with a scheduler that does the job of Test Composer. It does not run
+`crash-server`, because a stop of the process stops the full run:
 
 ```sh
 cargo run -p turso_stress -- --tx-mode concurrent --nr-threads 4 --nr-iterations 500
@@ -171,8 +183,8 @@ Three run parameters turn on the faults:
 The `Antithesis experiment` workflow and `scripts/antithesis/launch.sh` always turn on the three faults. They also clear
 `custom.include_for_node_termination`, so that the node kill fault does not also kill a container.
 
-The `limbo` container sets `TMPDIR` and its working directory to `/data`. Thus `mktemp --tmpdir` and the templates
-that open a database by a relative path create their files on the faulted volume.
+The `limbo` container sets `TMPDIR` and its working directory to `/data`. Thus the templates that open a database by
+a relative path create it on the faulted volume, and Turso creates its temporary files there.
 
 The `stress` template handles the faults in this way:
 
