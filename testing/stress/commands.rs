@@ -376,8 +376,16 @@ async fn eventually_check(session: &mut Session, label: &str) -> Result<(), Stop
     };
     let id = format!("{label}-liveness");
     events::transaction_started(&id, LIVENESS_WRITE);
-    run_until_ok(session, LIVENESS_WRITE, None).await?;
-    events::transaction_finished(&id, "committed");
+    let written = run_until_ok(session, LIVENESS_WRITE, None).await;
+    // The command runs again if the server stops during the check, and it
+    // then starts the message again. Thus each start has its end.
+    let outcome = if written.is_ok() {
+        "committed"
+    } else {
+        "interrupted"
+    };
+    events::transaction_finished(&id, outcome);
+    written?;
     let check = Check::Integrity { after_faults: true };
     run_until_ok(session, INTEGRITY_CHECK, Some(check)).await?;
     if let Schema::Fts { tables } = &*workload.schema {

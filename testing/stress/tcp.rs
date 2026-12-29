@@ -693,6 +693,62 @@ mod tests {
         assert_eq!(connections.load(Ordering::SeqCst), COMMAND_RESTARTS + 1);
     }
 
+    #[cfg(not(antithesis))]
+    #[tokio::test]
+    async fn the_check_after_the_faults_ends_its_liveness_message_if_the_server_goes_away() {
+        use tokio::io::AsyncWriteExt;
+
+        use crate::protocol::{Schema, Workload};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            // This server says that it has a database. Then it goes away
+            // when it gets the first statement of the check.
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            for _message in ["hello", "describe"] {
+                lines.next_line().await.unwrap();
+            }
+            let workload = Response::Workload(Workload {
+                tx_mode: TxMode::SQLite,
+                vfs: None,
+                schema: Arc::new(Schema::Tables(Vec::new())),
+                busy_timeout_ms: 1000,
+            });
+            let mut line = serde_json::to_string(&workload).unwrap();
+            line.push('\n');
+            write.write_all(line.as_bytes()).await.unwrap();
+            lines.next_line().await.unwrap();
+        });
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = {
+            let events = events.clone();
+            move || EventWriter(events.clone())
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut rng = CommandRng::new(7);
+        let mut session = connect(&address, "check").await;
+
+        let result =
+            commands::run(&Command::EventuallyCheck, &mut session, &mut rng, "check").await;
+
+        assert!(matches!(result, Err(Stop::Disconnected(_))), "{result:?}");
+        let events = String::from_utf8(events.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = events.lines().collect();
+        assert_eq!(lines.len(), 2, "{events}");
+        assert!(lines[0].contains("stress_transaction_started"), "{events}");
+        assert!(
+            lines[1].contains("stress_transaction_finished") && lines[1].contains("interrupted"),
+            "{events}"
+        );
+    }
+
     #[test]
     fn only_the_first_server_process_of_a_directory_starts_first() {
         let dir = tempfile::tempdir().unwrap();
@@ -725,6 +781,22 @@ mod tests {
         assert_eq!(fault_signal(192), Some(64));
         assert_eq!(fault_signal(193), None);
         assert_eq!(fault_signal(255), None);
+    }
+
+    /// Keeps the events of a test.
+    #[cfg(not(antithesis))]
+    struct EventWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    #[cfg(not(antithesis))]
+    impl std::io::Write for EventWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     /// Start a server on a free port, and give its address.
