@@ -162,9 +162,12 @@ impl TyperHandle {
         &self,
         set: &mut ast::Set,
         tables: &TableReferences,
+        dialect: &dyn crate::dialect::Dialect,
     ) -> Result<()> {
         match &self.0 {
-            Some(typing) => crate::translate::update::assign_set_values(set, tables, typing),
+            Some(typing) => {
+                crate::translate::update::assign_set_values(set, tables, typing, dialect)
+            }
             None => Ok(()),
         }
     }
@@ -1015,6 +1018,7 @@ pub(in crate::translate) fn is_typed_node(node: &Expr) -> bool {
     match node {
         Expr::Typed(_)
         | Expr::Column { .. }
+        | Expr::RowId { .. }
         | Expr::IsNull(_)
         | Expr::NotNull(_)
         | Expr::SubqueryResult { .. }
