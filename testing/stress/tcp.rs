@@ -65,8 +65,21 @@ async fn serve(opts: ServerOpts) -> std::io::Result<()> {
     // the same directory. The events of a server process that stopped show
     // what it did before the stop, so the file keeps them.
     let tracing_log = format!("{}.jsonl", opts.db_file);
+    #[cfg(antithesis)]
+    let started = format!("{}.started", opts.db_file);
     let server = Server::new(opts.db_file, true)?;
     let _tracer = Tracer::to_file(&tracing_log, true)?;
+    // Antithesis takes its first snapshot after the first server process
+    // listens, and each timeline continues from that snapshot. The first
+    // report of a process writes the catalog of all its assertions. The
+    // first server process writes the catalog here, before the snapshot.
+    // Thus the catalog is in the output one time, and not one time for each
+    // timeline. A later process starts after the snapshot, and it writes
+    // the catalog only if it reports a property.
+    #[cfg(antithesis)]
+    if first_start(std::path::Path::new(&started)) {
+        antithesis_sdk::antithesis_init();
+    }
     let listener = TcpListener::bind(&opts.listen).await?;
     println!("the stress server listens on {}", listener.local_addr()?);
     loop {
@@ -91,6 +104,29 @@ async fn serve(opts: ServerOpts) -> std::io::Result<()> {
             }
         });
     }
+}
+
+/// True for the first server process that calls this function with `marker`.
+/// The function makes the file `marker`, so a later process gets `false`.
+#[cfg(any(antithesis, test))]
+fn first_start(marker: &std::path::Path) -> bool {
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker);
+    let Ok(file) = created else {
+        // The file exists, or a disk fault prevents the answer. Antithesis
+        // starts the faults after its first snapshot, so a fault shows a
+        // later process.
+        return false;
+    };
+    // A power loss must not remove the file. If it does, the only result is
+    // that one later process writes the catalog at its start.
+    let _ = file.sync_all();
+    if let Some(Ok(directory)) = marker.parent().map(std::fs::File::open) {
+        let _ = directory.sync_all();
+    }
+    true
 }
 
 async fn serve_connection(server: &Server, stream: TcpStream) -> std::io::Result<()> {
@@ -286,7 +322,7 @@ mod tests {
 
     use tokio::net::TcpListener;
 
-    use super::{check_after_faults, serve_connection, Client, CHECK_RESTARTS};
+    use super::{check_after_faults, first_start, serve_connection, Client, CHECK_RESTARTS};
     use crate::commands::{self, Command};
     use crate::protocol::{Check, Response, TxMode, Value};
     use crate::rng::CommandRng;
@@ -425,6 +461,18 @@ mod tests {
 
         assert!(matches!(result, Err(Stop::Disconnected(_))), "{result:?}");
         assert_eq!(connections.load(Ordering::SeqCst), CHECK_RESTARTS + 1);
+    }
+
+    #[test]
+    fn only_the_first_server_process_of_a_directory_starts_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("stress.db.started");
+
+        assert!(first_start(&marker));
+        assert!(!first_start(&marker));
+        // A file that the process cannot make shows nothing about the
+        // processes before this one, so this is not a first start.
+        assert!(!first_start(&dir.path().join("missing/stress.db.started")));
     }
 
     /// Start a server on a free port, and give its address.

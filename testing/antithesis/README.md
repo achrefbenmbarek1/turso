@@ -74,7 +74,16 @@ database. The check after the faults fails if the server has no database, becaus
 The server reports the properties of the test to Antithesis, and a test command does not. When a process reports its
 first assertion, the Antithesis SDK writes the catalog of all the assertions of the binary, which is about 400 KB.
 Each test command is a new process. Thus a command that reports an assertion on each run fails the Antithesis property
-"Logging output was limited".
+"Logging output was limited". The limit of this property is 200 MB of output for each core-hour of the simulation.
+
+A server process that opens the database writes the catalog too, and the first result of each assertion that it gets
+to. Together, that is about 0.5 MB for each server process. The template limits this output in these ways:
+
+- The first server process writes the catalog at its start. Antithesis takes its first snapshot after the server
+  starts, and each timeline continues from that snapshot. Thus this catalog is in the output one time, and not one
+  time for each timeline.
+- A later server process reports nothing before it opens the database. Thus a server that starts again and gets no
+  request writes nothing.
 
 To add a property that a command examines, do these steps:
 

@@ -6,9 +6,9 @@
 # 400 KB. A command that reports an assertion on each run thus fails the
 # Antithesis property "Logging output was limited".
 #
-# The server is one process for the full timeline, so it reports the
-# properties. testing/stress/server.rs and testing/stress/checks.rs are the
-# code that only the server runs.
+# The server is one process until a fault or a test command stops it, so it
+# reports the properties. testing/stress/server.rs and
+# testing/stress/checks.rs are the code that only the server runs.
 #
 # turso_assert_unreachable! and turso_soft_unreachable! stay permitted,
 # because they report only on the path that shows a failure.

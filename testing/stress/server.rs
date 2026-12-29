@@ -93,6 +93,10 @@ struct Store {
     /// True while the database does not have the schema of the setup. The
     /// server makes the schema when it opens the database.
     schema_missing: bool,
+    /// True if an earlier server process made the database, and its files
+    /// are on the disk. The first open of this process then recovers what
+    /// the earlier process left.
+    from_earlier_process: bool,
     /// The connections to `db` of the sessions that ended. The connection
     /// that waited longest is first. A task that holds the read lock of the
     /// store can change this queue. A task that needs this lock and the lock
@@ -151,12 +155,6 @@ impl Server {
         let memory_io = setup
             .as_ref()
             .and_then(|setup| memory_io(setup.workload.vfs.as_deref()));
-        // If this property never holds in a run, nothing stopped the server,
-        // and the run did not exercise recovery after a crash.
-        turso_macros::turso_assert_sometimes!(
-            setup.is_some() && memory_io.is_none(),
-            "the stress server starts with the database of an earlier process"
-        );
         Ok(Arc::new(Self {
             sql_logger: SqlLogger::new(&format!("{db_file}.sql"), setup.is_some())?,
             db_file,
@@ -166,6 +164,7 @@ impl Server {
                 // process. This process has an empty database, and it makes
                 // the schema again.
                 schema_missing: memory_io.is_some(),
+                from_earlier_process: setup.is_some() && memory_io.is_none(),
                 kept: Mutex::new(VecDeque::new()),
                 setup,
                 db: None,
@@ -604,6 +603,16 @@ impl Server {
             assert_not_engine_bug(SERVER_LABEL, "open the database", error);
         }
         store.db = Some(result?);
+        // If this property never holds in a run, nothing stopped the server,
+        // and the run did not exercise recovery after a crash. The server
+        // reports the property here, and not at its start: the first report
+        // of a process writes the catalog of all the assertions to the
+        // output of Antithesis, and a server process that starts again and
+        // gets no request must not do that.
+        turso_macros::turso_assert_sometimes!(
+            store.from_earlier_process,
+            "the stress server opens the database of an earlier process"
+        );
         Ok(())
     }
 

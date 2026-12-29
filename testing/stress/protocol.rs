@@ -159,7 +159,8 @@ pub(crate) enum Request {
 /// not. When a process reports its first assertion, the Antithesis SDK writes
 /// the catalog of all the assertions of the binary. A test command is a new
 /// process each time, so each command that reports an assertion writes the
-/// catalog again. The server is one process for the full timeline.
+/// catalog again. The server is one process until a fault or a test command
+/// stops it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Check {
     /// The statement is `PRAGMA integrity_check`, and its rows must show no
