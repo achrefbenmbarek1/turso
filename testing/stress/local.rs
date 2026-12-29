@@ -32,8 +32,8 @@ const PARALLEL_COMMANDS: &[(Command, u32)] = &[
     (Command::HotRows, 4),
     (Command::LargeValues, 2),
     (Command::Savepoints, 2),
-    (Command::Checkpoint, 2),
-    (Command::IntegrityCheck, 1),
+    (Command::Checkpoint, 4),
+    (Command::IntegrityCheck, 2),
 ];
 
 /// The commands that run only while no other command runs, and how often the
