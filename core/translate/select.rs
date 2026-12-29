@@ -8,7 +8,7 @@ use super::plan::{
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
 use crate::ast::{self, CompoundSelect, Expr};
-use crate::dialect::{ClauseKind, ExistsQuery, Refusal, ResultAliases};
+use crate::dialect::{ClauseKind, DialectFacts, ExistsQuery, Refusal, ResultAliases};
 use crate::schema::{Column, Table};
 use crate::stack::trace_stack;
 use crate::sync::Arc;
@@ -2530,7 +2530,7 @@ fn replace_column_number_with_copy_of_column_expr(
         _ => {}
     }
 
-    let Some(position) = column_position(order_by_or_group_by_expr) else {
+    let Some(position) = column_position(order_by_or_group_by_expr, dialect.facts())? else {
         return Ok(false);
     };
     let index = position_index(position, columns.len(), term, dialect)?;
@@ -2584,11 +2584,14 @@ fn resolve_compound_order_by_expr(
                 term_number,
             );
         }
-        // Case 1: A column position, such as `2`, `+2` or `-(-2)`. A term in
-        // parentheses is not one here: with SQLite syntax the arm above takes
-        // them away, and in the PostgreSQL frontend `ROW(2)` is a row.
-        ast::Expr::Literal(_) | ast::Expr::Unary(..) => {
-            if let Some(position) = column_position(expr) {
+        // Case 1: A column position, such as `2`, `+2`, `-(-2)` or `a AND 0`.
+        // A term in parentheses is not one here: with SQLite syntax the arm
+        // above takes them away, and in the PostgreSQL frontend `ROW(2)` is a
+        // row.
+        ast::Expr::Literal(_)
+        | ast::Expr::Unary(..)
+        | ast::Expr::Binary(_, ast::Operator::And, _) => {
+            if let Some(position) = column_position(expr, resolver.facts())? {
                 let term = ClauseTerm {
                     clause: "ORDER BY",
                     number: term_number,
@@ -2891,10 +2894,12 @@ fn as_sqlite_tree(expr: &mut ast::Expr) -> Result<()> {
 /// and `+(+a)` is `+a`, but NOT and `~` keep the plus under them, so
 /// `NOT +a` is not `NOT a`. It builds `a ISNULL` for `a IS NULL`, and
 /// `a NOTNULL` for `a IS NOT NULL` (binaryToUnaryIfNull), for a NULL that is
-/// written there. The parser does this to the expression as written, before
-/// the binder puts the expression of an alias in the place of its name. So
-/// with `+a AS x`, `-x` is `-(+a)`, which is not `-a`, and with an alias `n`
-/// of a NULL result column, `a IS n` is not `a ISNULL`.
+/// written there. It builds an AND as the integer 0 when an operand is false
+/// for it and no operand calls a function (see [and_is_zero_for_parser]), so
+/// `a+(b AND 0)` is `a+0`. The parser does this to the expression as written,
+/// before the binder puts the expression of an alias in the place of its
+/// name. So with `+a AS x`, `-x` is `-(+a)`, which is not `-a`, and with an
+/// alias `n` of a NULL result column, `a IS n` is not `a ISNULL`.
 ///
 /// The IN rule of parse.y builds `x IN (c)` for one constant `c` as
 /// `x = +c`, and `x NOT IN (c)` as `NOT (x = +c)`, when `x` is not a row
@@ -2908,6 +2913,12 @@ fn as_sqlite_parse_tree(
     resolver: &Resolver,
 ) -> Result<()> {
     walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
+        if let Expr::Binary(lhs, ast::Operator::And, rhs) = node {
+            if and_is_zero_for_parser(lhs, rhs, resolver.facts())? {
+                *node = Expr::Literal(ast::Literal::Numeric("0".to_string()));
+                return Ok(WalkControl::SkipChildren);
+            }
+        }
         if let Expr::Unary(ast::UnaryOperator::Negative | ast::UnaryOperator::Positive, operand) =
             node
         {
@@ -2974,10 +2985,16 @@ fn as_sqlite_parse_tree(
 /// builds it as an equality. The rule cannot be decided on the bound
 /// expression: the binder makes a name in double quotes that names no column
 /// a string, but the parser takes `"x"` for a name, which is no constant. So
-/// `b IN ("x")` stays an IN list.
+/// `b IN ("x")` stays an IN list. An AND that the parser builds as the
+/// integer 0 has no IN list for that walk, see [and_is_zero_for_parser].
 fn in_list_rules(expr: &ast::Expr, resolver: &Resolver) -> Result<Vec<bool>> {
     let mut rules = Vec::new();
     walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
+        if let Expr::Binary(lhs, ast::Operator::And, rhs) = node {
+            if and_is_zero_for_parser(lhs, rhs, resolver.facts())? {
+                return Ok(WalkControl::SkipChildren);
+            }
+        }
         if let Expr::InList {
             lhs,
             not: _not,
@@ -3006,10 +3023,18 @@ fn in_list_is_equality(lhs: &Expr, rhs: &[Box<Expr>], resolver: &Resolver) -> Re
 /// parse.y (sqlite3ExprIsConstant): it names no column, has no subquery, and
 /// calls only constant scalar functions, as exprNodeIsConstantFunction
 /// decides: functions that give one value in the statement
-/// ([crate::function::Func::is_constant_in_statement]).
+/// ([crate::function::Func::is_constant_in_statement]). The parser builds
+/// an AND before the IN rule reads it, so an AND that it builds as the
+/// integer 0 is a constant, also when it names a column, see
+/// [and_is_zero_for_parser].
 fn is_constant_for_sqlite_parser(expr: &ast::Expr, resolver: &Resolver) -> Result<bool> {
     let mut constant = true;
     walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
+        if let Expr::Binary(lhs, ast::Operator::And, rhs) = node {
+            if and_is_zero_for_parser(lhs, rhs, resolver.facts())? {
+                return Ok(WalkControl::SkipChildren);
+            }
+        }
         let node_is_constant = match node {
             Expr::FunctionCall {
                 name,
@@ -3077,16 +3102,103 @@ fn take_unary_plus_operand(expr: &mut ast::Expr) -> Option<Box<ast::Expr>> {
 /// under any number of unary plus and minus signs, such as `+2` or `-(-2)`.
 /// The literal can be hexadecimal or have digit separators, such as `0x2`.
 /// SQLite keeps no node for parentheses, so they do not change the result.
-fn column_position(term: &ast::Expr) -> Option<i64> {
-    match term {
-        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => column_position(&exprs[0]),
-        ast::Expr::Unary(ast::UnaryOperator::Positive, operand) => column_position(operand),
+/// An AND that the parser of the dialect with the facts `facts` builds as the
+/// integer 0 is the position 0, see [and_is_zero_for_parser].
+fn column_position(term: &ast::Expr, facts: &DialectFacts) -> Result<Option<i64>> {
+    Ok(match term {
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => column_position(&exprs[0], facts)?,
+        ast::Expr::Unary(ast::UnaryOperator::Positive, operand) => column_position(operand, facts)?,
         ast::Expr::Unary(ast::UnaryOperator::Negative, operand) => {
-            column_position(operand).map(|position| -position)
+            column_position(operand, facts)?.map(|position| -position)
         }
         ast::Expr::Literal(ast::Literal::Numeric(text)) => int32_literal(text).map(i64::from),
+        ast::Expr::Binary(lhs, ast::Operator::And, rhs)
+            if and_is_zero_for_parser(lhs, rhs, facts)? =>
+        {
+            Some(0)
+        }
         _ => None,
-    }
+    })
+}
+
+/// Whether the parser of the dialect with the facts `facts` builds
+/// `lhs AND rhs` as the integer 0. SQLite's parser does so when
+/// [and_is_zero_for_sqlite_parser] says so, and PostgreSQL's parser keeps
+/// the AND (see [crate::dialect::QueryFacts::and_with_false_operand_is_zero]).
+fn and_is_zero_for_parser(lhs: &ast::Expr, rhs: &ast::Expr, facts: &DialectFacts) -> Result<bool> {
+    Ok(facts.queries.and_with_false_operand_is_zero && and_is_zero_for_sqlite_parser(lhs, rhs)?)
+}
+
+/// Whether SQLite's parser builds `lhs AND rhs` as the integer 0, as
+/// sqlite3ExprAnd does: an operand is false for the parser (EP_IsFalse, see
+/// [is_false_for_sqlite_parser]), and no operand calls a function
+/// (EP_HasFunc, see [calls_function_for_sqlite_parser]). So `a AND 0` and
+/// `a AND (b IN ())` are 0, but `abs(a) AND 0` and `a AND false` are not.
+fn and_is_zero_for_sqlite_parser(lhs: &ast::Expr, rhs: &ast::Expr) -> Result<bool> {
+    Ok(
+        (is_false_for_sqlite_parser(lhs)? || is_false_for_sqlite_parser(rhs)?)
+            && !calls_function_for_sqlite_parser(lhs)?
+            && !calls_function_for_sqlite_parser(rhs)?,
+    )
+}
+
+/// Whether SQLite's parser gives `expr` the flag EP_IsFalse: an integer
+/// literal of value 0 that fits in 32 bits, such as `0` or `0x0`
+/// (sqlite3ExprAlloc), the FALSE of `x IN ()`, or an AND that it builds as
+/// the integer 0. SQLite keeps no node for parentheses. A literal with a
+/// digit separator, such as `0_0`, does not get the flag
+/// (sqlite3DequoteNumber), nor does a sign, as in `-0`, nor the word
+/// `false`, which is a name until the binder reads it.
+fn is_false_for_sqlite_parser(expr: &ast::Expr) -> Result<bool> {
+    Ok(match expr {
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
+            is_false_for_sqlite_parser(&exprs[0])?
+        }
+        ast::Expr::Literal(ast::Literal::Numeric(text)) => {
+            text.starts_with(|c: char| c.is_ascii_digit())
+                && !text.contains('_')
+                && int32_literal(text) == Some(0)
+        }
+        ast::Expr::Literal(ast::Literal::False(spelling)) => spelling.is_of_empty_in_list(),
+        ast::Expr::Binary(lhs, ast::Operator::And, rhs) => and_is_zero_for_sqlite_parser(lhs, rhs)?,
+        _ => false,
+    })
+}
+
+/// Whether SQLite's parser gives `expr` the flag EP_HasFunc: it calls a
+/// function, also through an operator that the parser builds as a call,
+/// which LIKE, GLOB, MATCH, REGEXP, `->`, `->>` and CURRENT_TIME are. A call
+/// in a subquery does not count, nor a call in the arguments of the table of
+/// `x IN f(...)`, which the parser puts in a subquery.
+fn calls_function_for_sqlite_parser(expr: &ast::Expr) -> Result<bool> {
+    let mut calls = false;
+    walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
+        match node {
+            Expr::FunctionCall { .. }
+            | Expr::FunctionCallStar { .. }
+            | Expr::Like { .. }
+            | Expr::Literal(
+                ast::Literal::CurrentDate
+                | ast::Literal::CurrentTime
+                | ast::Literal::CurrentTimestamp,
+            )
+            | Expr::Binary(_, ast::Operator::ArrowRight | ast::Operator::ArrowRightShift, _) => {
+                calls = true;
+                Ok(WalkControl::SkipChildren)
+            }
+            Expr::InTable {
+                lhs,
+                not: _not,
+                rhs: _rhs,
+                args: _args,
+            } => {
+                calls |= calls_function_for_sqlite_parser(lhs)?;
+                Ok(WalkControl::SkipChildren)
+            }
+            _ => Ok(WalkControl::Continue),
+        }
+    })?;
+    Ok(calls)
 }
 
 /// The value of the numeric literal `text` when it is an integer that

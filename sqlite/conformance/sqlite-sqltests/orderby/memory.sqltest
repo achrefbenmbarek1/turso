@@ -1023,3 +1023,44 @@ expect {
     1|-10
     3|-5
 }
+
+# As SQLite's parser builds an AND (sqlite3ExprAnd), an AND with an operand
+# that is the integer 0, the FALSE of `x IN ()` or such an AND, and no
+# function call, is the integer 0, so the term is the position 0.
+test orderby_and_with_a_zero_operand_is_position_zero {
+    CREATE TABLE t(a, b);
+    SELECT a FROM t ORDER BY (a AND 0);
+}
+expect error {
+    1st ORDER BY term out of range - should be between 1 and 1
+}
+
+test groupby_and_with_a_false_operand_is_position_zero {
+    CREATE TABLE t(a, b);
+    SELECT a FROM t GROUP BY a AND (b AND (b IN ()));
+}
+expect error {
+    1st GROUP BY term out of range - should be between 1 and 1
+}
+
+# An operand that calls a function, a word `false`, a sign or a digit
+# separator keeps the AND, which is the same constant in each row.
+test orderby_and_without_a_false_operand_for_the_parser_is_no_position {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (3, 1), (1, 2);
+    SELECT a FROM t ORDER BY abs(a) AND 0, a;
+    SELECT a FROM t ORDER BY a AND false, a;
+    SELECT a FROM t ORDER BY a AND -0, a;
+    SELECT a FROM t ORDER BY a AND 0_0, a;
+}
+expect {
+    1
+    3
+    1
+    3
+    1
+    3
+    1
+    3
+}
+
