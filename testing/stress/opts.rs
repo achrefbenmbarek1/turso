@@ -37,6 +37,12 @@ pub(crate) struct ServerOpts {
     /// Database file. The server keeps its logs and its state next to this file
     #[clap(short = 'd', long)]
     pub(crate) db_file: String,
+
+    /// The exit status of the server process before this one, as a shell
+    /// gives it. The loop that starts the server again sets this option. The
+    /// server reports a process that a signal stopped
+    #[clap(long, env = "TURSO_STRESS_EARLIER_STATUS")]
+    pub(crate) earlier_status: Option<u8>,
 }
 
 #[derive(clap::Args, Clone)]

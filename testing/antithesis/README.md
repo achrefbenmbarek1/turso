@@ -69,6 +69,19 @@ A loop in the `stress-server` container starts the server again when it stops. T
 database of the process before it. If the database was in memory, the new process makes the schema again in an empty
 database. The check after the faults fails if the server has no database, because such a timeline tests nothing.
 
+The loop gives the exit status of the server to the next server process. The status shows why the server stopped:
+
+| Status | Cause |
+| --- | --- |
+| 0 | An assertion of Turso failed in the Antithesis build. The process reported the assertion. |
+| 1 | `parallel_driver_crash_server.sh` asked for the stop, or the server did not start. |
+| 101 | The server panicked. The process reported the property `the stress server panicked`. |
+| 128 + N | Signal N stopped the server. |
+
+A process that a signal stops reports nothing. Thus the next server process reports the property
+`a signal stopped the stress server process`. Examples are SIGSEGV, and SIGABRT after a stack overflow. The signals
+SIGHUP, SIGINT, SIGQUIT, SIGKILL and SIGTERM are not a failure, because they come from outside of the server.
+
 ### Assertions
 
 The server reports the properties of the test to Antithesis, and a test command does not. When a process reports its

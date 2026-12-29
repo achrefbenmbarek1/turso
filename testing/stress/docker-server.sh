@@ -15,9 +15,12 @@ pause=200
 while true; do
     start=$SECONDS
     "$@"
+    # The next server process gets the status. It reports a server process
+    # that a signal stopped, because such a process reports nothing.
+    export TURSO_STRESS_EARLIER_STATUS=$?
     # The time shows how frequently the server starts, which decides how much
     # output the run writes.
-    echo "the stress server stopped with status $? after $(( SECONDS - start )) s"
+    echo "the stress server stopped with status $TURSO_STRESS_EARLIER_STATUS after $(( SECONDS - start )) s"
     # A server that stops soon after its start is in a state that stops it
     # again. Each server process that opens the database writes the catalog of
     # its assertions, about 0.5 MB, to the output of Antithesis, and

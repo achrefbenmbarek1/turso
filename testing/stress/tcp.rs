@@ -45,8 +45,22 @@ pub(crate) fn server_main(opts: ServerOpts) -> ExitCode {
             "the stress server panicked",
             &serde_json::json!({ "panic": info.to_string() })
         );
-        std::process::abort();
+        // The process reported the panic. An abort stops the process with a
+        // signal, and the next server process then reports a second failure
+        // for the same panic. 101 is the status of a Rust program that a
+        // panic stops.
+        std::process::exit(101);
     }));
+    if let Some(signal) = opts.earlier_status.and_then(fault_signal) {
+        // A process that such a signal stops reports nothing, and a test
+        // command sees only a connection that ends. Thus this process
+        // reports the stop.
+        eprintln!("signal {signal} stopped the server process before this one");
+        turso_macros::turso_soft_unreachable!(
+            "a signal stopped the stress server process",
+            { "signal": signal }
+        );
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -58,6 +72,19 @@ pub(crate) fn server_main(opts: ServerOpts) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Give the signal that stopped a process, if the signal shows a fault of the
+/// program. `status` is the exit status that a shell gives for the process.
+fn fault_signal(status: u8) -> Option<u8> {
+    // A shell gives the status 128 + N to a process that signal N stopped.
+    let signal = status.checked_sub(128)?;
+    // SIGHUP (1), SIGINT (2), SIGQUIT (3), SIGKILL (9) and SIGTERM (15) come
+    // from outside of the process: from a person, from the system, or from a
+    // fault of Antithesis. No part of the test sends a different signal to
+    // the server. Thus a different signal shows a fault of the program, for
+    // example SIGSEGV, or SIGABRT after a stack overflow.
+    ((1..=64).contains(&signal) && !matches!(signal, 1 | 2 | 3 | 9 | 15)).then_some(signal)
 }
 
 async fn serve(opts: ServerOpts) -> std::io::Result<()> {
@@ -322,7 +349,9 @@ mod tests {
 
     use tokio::net::TcpListener;
 
-    use super::{check_after_faults, first_start, serve_connection, Client, CHECK_RESTARTS};
+    use super::{
+        check_after_faults, fault_signal, first_start, serve_connection, Client, CHECK_RESTARTS,
+    };
     use crate::commands::{self, Command};
     use crate::protocol::{Check, Response, TxMode, Value};
     use crate::rng::CommandRng;
@@ -473,6 +502,28 @@ mod tests {
         // A file that the process cannot make shows nothing about the
         // processes before this one, so this is not a first start.
         assert!(!first_start(&dir.path().join("missing/stress.db.started")));
+    }
+
+    #[test]
+    fn only_a_signal_from_the_program_shows_a_fault() {
+        // A server process exits with 0 after an assertion that it
+        // reported, with 1 after a request to stop, and with 101 after a
+        // panic that it reported.
+        for status in [0, 1, 101, 127, 128] {
+            assert_eq!(fault_signal(status), None, "status {status}");
+        }
+        // SIGHUP, SIGINT, SIGQUIT, SIGKILL and SIGTERM.
+        for status in [129, 130, 131, 137, 143] {
+            assert_eq!(fault_signal(status), None, "status {status}");
+        }
+        // SIGILL, SIGABRT, SIGBUS, SIGFPE and SIGSEGV.
+        for (status, signal) in [(132, 4), (134, 6), (135, 7), (136, 8), (139, 11)] {
+            assert_eq!(fault_signal(status), Some(signal), "status {status}");
+        }
+        // The largest signal number is 64.
+        assert_eq!(fault_signal(192), Some(64));
+        assert_eq!(fault_signal(193), None);
+        assert_eq!(fault_signal(255), None);
     }
 
     /// Start a server on a free port, and give its address.

@@ -2,9 +2,11 @@
 //! containers of Antithesis do.
 #![cfg(not(shuttle))]
 
+use std::io::Read;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const TURSO_STRESS: &str = env!("CARGO_BIN_EXE_turso_stress");
 
@@ -174,6 +176,73 @@ fn the_restart_loop_waits_longer_after_each_short_run_of_the_server() {
     assert_eq!(pauses, expected);
 }
 
+/// A server process that stops on a signal such as SIGSEGV reports nothing,
+/// and a test command sees only that its connection ends. Thus the restart
+/// loop gives the exit status to the next server process, which reports it.
+#[cfg(unix)]
+#[test]
+fn the_restart_loop_gives_the_exit_status_to_the_next_server_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let statuses = dir.path().join("statuses");
+    // This command is a server that records the status that it gets. A
+    // shell gives the status 139 to a process that SIGSEGV stopped.
+    let server = format!(
+        "echo \"${{TURSO_STRESS_EARLIER_STATUS:-none}}\" >> '{}'; exit 139",
+        statuses.display()
+    );
+    let mut restart_loop = Command::new("bash")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/docker-server.sh"))
+        .args(["bash", "-c", &server])
+        .env_remove("TURSO_STRESS_EARLIER_STATUS")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    // The second start comes after a pause of 0.4 s.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let recorded = loop {
+        let recorded = std::fs::read_to_string(&statuses).unwrap_or_default();
+        if recorded.lines().count() >= 2 || Instant::now() >= deadline {
+            break recorded;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    restart_loop.kill().unwrap();
+    restart_loop.wait().unwrap();
+
+    let recorded: Vec<&str> = recorded.lines().take(2).collect();
+    assert_eq!(recorded, ["none", "139"]);
+}
+
+#[test]
+fn a_server_process_reports_the_process_before_it_that_a_signal_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    // 139 is the status after SIGSEGV. 137 is the status after SIGKILL,
+    // which a fault of Antithesis or the system sends.
+    for (status, reports) in [("139", true), ("137", false)] {
+        let address = free_address();
+        let child = Command::new(TURSO_STRESS)
+            .args(["server", "--listen", &address, "--db-file"])
+            .arg(dir.path().join(format!("{status}.db")))
+            .env("TURSO_STRESS_EARLIER_STATUS", status)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut server = Server(child);
+        // The server reports before it listens.
+        run(&address, &["ping"]);
+        let mut pipe = server.0.stderr.take().unwrap();
+        drop(server);
+        let mut stderr = String::new();
+        pipe.read_to_string(&mut stderr).unwrap();
+        assert_eq!(
+            stderr.contains("signal 11 stopped the server process before this one"),
+            reports,
+            "status {status}: {stderr}"
+        );
+    }
+}
+
 /// Run the restart loop of the server container in the directory `dir`, and
 /// give the pauses that the loop asks for. `server` is the command of the
 /// server, and `functions` are shell commands that run before the loop. The
@@ -198,6 +267,7 @@ fn run_restart_loop(dir: &Path, functions: &str, server: &[&str], pauses: usize)
         .args(["-c", &script])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/docker-server.sh"))
         .args(server)
+        .env_remove("TURSO_STRESS_EARLIER_STATUS")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
