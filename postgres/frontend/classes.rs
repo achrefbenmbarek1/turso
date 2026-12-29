@@ -76,6 +76,7 @@ use crate::depends::{
     SequenceOwner, PG_CLASS_OID,
 };
 use crate::descriptions::{emit_delete_comments, Dropped};
+use crate::enum_labels::EnumLabelOrder;
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::function_catalog;
 use crate::indexes::{IndexKey, KeyType, NewIndex, NewIndexColumn};
@@ -1057,7 +1058,11 @@ pub(crate) fn row_security_policies<'a>(
 /// The catalog of a PostgreSQL database: the engine's `sqlite_schema` rows,
 /// and a class row for each relation of the main database.
 #[derive(Debug, Default)]
-pub(crate) struct PostgresCatalog;
+pub(crate) struct PostgresCatalog {
+    /// Here because this value lives as long as the database is open. A schema is built again
+    /// many times.
+    enum_label_order: Arc<EnumLabelOrder>,
+}
 
 // FIXME(pg-stored-text): `build_schema` goes to the catalog of SQLite, because tursopg
 // stores the text of each table and of each index in `sqlite_schema`, and the catalog of
@@ -1527,7 +1532,7 @@ impl Catalog for PostgresCatalog {
         schema: &mut Schema,
         rows: &[turso_core::dialect::SchemaStateRow],
     ) -> turso_core::Result<()> {
-        crate::schema_state::apply_recovered_rows(schema, rows)
+        crate::schema_state::apply_recovered_rows(schema, rows, &self.enum_label_order)
     }
 }
 

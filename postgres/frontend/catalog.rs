@@ -58,6 +58,7 @@ const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
 /// The PostgreSQL dialect: core's `Dialect` and `DialectChecks` for the PostgreSQL frontend.
 /// A bound value must already be in the stored form of the parameter's type.
 /// [crate::Statement::bind_at] converts client values.
+/// Each open database needs its own value, because `catalog` has the order of its enum labels.
 #[derive(Debug, Default)]
 pub struct PostgresDialect {
     catalog: crate::classes::PostgresCatalog,

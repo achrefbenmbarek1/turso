@@ -32,9 +32,10 @@ pub(super) struct ReplayedSchema {
     new_state_rows: std::vec::Vec<SchemaStateRow>,
     /// By the root page of the index. An index that is not here can still exist.
     ///
-    /// A comparison function of the dialect can keep the types that it was made with, as
-    /// enum_cmp does. It stays right when a transaction changes a type: the dialect refuses
-    /// a change that an existing index cannot compare. An open database relies on this too.
+    /// It stays right when a transaction changes a type. The dialect refuses a change that an
+    /// existing index cannot compare, and a comparison function that was made before the change
+    /// gets the new values, such as an enum label, from [crate::dialect::Catalog::apply_state_rows].
+    /// An open database relies on this too.
     index_infos: HashMap<i64, Arc<IndexInfo>>,
     /// Whether a transaction changed the schema.
     changed: bool,
@@ -178,11 +179,12 @@ impl<Clock: LogicalClock, A: RowVersionAllocator> MvStore<Clock, A> {
         let root_page = self
             .current_root_page(&index_id)
             .map_or_else(|| i64::from(index_id), |root_page| root_page as i64);
+        // A key of an index in `index_infos` can have an enum label that is in these rows.
+        self.apply_new_state_rows(connection, schema)?;
         if !schema.index_infos.contains_key(&root_page) {
             let Some(table) = schema.rows.table_of_index(root_page)? else {
                 return Ok(None);
             };
-            self.apply_new_state_rows(connection, schema)?;
             let table_schema = self.build_schema_from_rows(
                 connection,
                 schema.rows.table_and_indexes(&table)?,
