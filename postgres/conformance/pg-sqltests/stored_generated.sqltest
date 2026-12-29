@@ -1082,3 +1082,16 @@ expect {
     {}|0
     {1,2}|2
 }
+
+test insert-default-into-a-generated-column-of-a-not-null-domain {
+    CREATE DOMAIN d AS int NOT NULL;
+    CREATE TABLE g (a int, b d GENERATED ALWAYS AS (a * 2) STORED, c int);
+    INSERT INTO g VALUES (1, DEFAULT, 2);
+    INSERT INTO g VALUES (2, DEFAULT, 3), (3, DEFAULT, 4);
+    SELECT * FROM g ORDER BY a;
+}
+expect {
+    1|2|2
+    2|4|3
+    3|6|4
+}

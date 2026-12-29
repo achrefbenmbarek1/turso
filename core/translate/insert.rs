@@ -502,9 +502,12 @@ pub(super) fn bind_insert_statement(
         resolver
             .typing
             .assign_insert_source(&mut query.plan, &|position| {
+                // The row computes a generated column. The source has a NULL there, which a
+                // domain can refuse.
                 targets
                     .get(position)
                     .and_then(|target| target.column(&table))
+                    .filter(|column| !column.is_generated())
             })?;
     }
     let columns = InsertColumns::bind(&table, targets, rowid, resolver)?;
