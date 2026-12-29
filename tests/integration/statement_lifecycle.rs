@@ -1606,31 +1606,13 @@ fn begin_joins_temp_writer(conn: &Arc<Connection>, observer: &Arc<Connection>) {
 }
 
 #[test]
-fn test_wal_begin_immediate_joins_temp_writer() {
-    let env = SameConnectionWal::new(":memory:wal-begin-immediate-temp-writer");
-    env.setup_rows_table();
-    begin_joins_temp_writer(&env.conn, &env.observer);
+fn test_begin_immediate_joins_temp_writer() {
+    run_in_wal_and_mvcc(begin_joins_temp_writer);
 }
 
 #[test]
-fn test_mvcc_begin_immediate_joins_temp_writer() {
-    let env = SameConnectionMvcc::new(":memory:mvcc-begin-immediate-temp-writer");
-    env.setup_rows_table();
-    begin_joins_temp_writer(&env.conn, &env.observer);
-}
-
-#[test]
-fn test_wal_begin_immediate_joins_returning_writer() {
-    let env = SameConnectionWal::new(":memory:wal-begin-immediate-returning-writer");
-    env.setup_rows_table();
-    begin_joins_returning_writer(&env.conn, &env.observer);
-}
-
-#[test]
-fn test_mvcc_begin_immediate_joins_returning_writer() {
-    let env = SameConnectionMvcc::new(":memory:mvcc-begin-immediate-returning-writer");
-    env.setup_rows_table();
-    begin_joins_returning_writer(&env.conn, &env.observer);
+fn test_begin_immediate_joins_returning_writer() {
+    run_in_wal_and_mvcc(begin_joins_returning_writer);
 }
 
 /// With change data capture, COMMIT adds its own record to the CDC table. A
@@ -1738,17 +1720,8 @@ fn refused_cdc_commit_steps_again(conn: &Arc<Connection>, observer: &Arc<Connect
 }
 
 #[test]
-fn test_wal_refused_cdc_commit_steps_again() {
-    let env = SameConnectionWal::new(":memory:wal-refused-cdc-commit");
-    env.setup_rows_table();
-    refused_cdc_commit_steps_again(&env.conn, &env.observer);
-}
-
-#[test]
-fn test_mvcc_refused_cdc_commit_steps_again() {
-    let env = SameConnectionMvcc::new(":memory:mvcc-refused-cdc-commit");
-    env.setup_rows_table();
-    refused_cdc_commit_steps_again(&env.conn, &env.observer);
+fn test_refused_cdc_commit_steps_again() {
+    run_in_wal_and_mvcc(refused_cdc_commit_steps_again);
 }
 
 /// A stale statement in a transaction must still run when another connection
@@ -1814,17 +1787,8 @@ fn begin_keeps_its_transaction_when_an_earlier_select_ends(
 }
 
 #[test]
-fn test_wal_begin_keeps_its_transaction_when_an_earlier_select_ends() {
-    let env = SameConnectionWal::new(":memory:wal-begin-after-select");
-    env.setup_rows_table();
-    begin_keeps_its_transaction_when_an_earlier_select_ends(&env.conn, &env.observer);
-}
-
-#[test]
-fn test_mvcc_begin_keeps_its_transaction_when_an_earlier_select_ends() {
-    let env = SameConnectionMvcc::new(":memory:mvcc-begin-after-select");
-    env.setup_rows_table();
-    begin_keeps_its_transaction_when_an_earlier_select_ends(&env.conn, &env.observer);
+fn test_begin_keeps_its_transaction_when_an_earlier_select_ends() {
+    run_in_wal_and_mvcc(begin_keeps_its_transaction_when_an_earlier_select_ends);
 }
 
 /// A statement that is prepared again must not end the transaction in which
@@ -1871,17 +1835,19 @@ fn stale_statement_keeps_rows_of_active_writer(conn: &Arc<Connection>, observer:
 }
 
 #[test]
-fn test_wal_stale_statement_keeps_rows_of_active_writer() {
-    let env = SameConnectionWal::new(":memory:wal-stale-statement-active-writer");
-    env.setup_rows_table();
-    stale_statement_keeps_rows_of_active_writer(&env.conn, &env.observer);
+fn test_stale_statement_keeps_rows_of_active_writer() {
+    run_in_wal_and_mvcc(stale_statement_keeps_rows_of_active_writer);
 }
 
-#[test]
-fn test_mvcc_stale_statement_keeps_rows_of_active_writer() {
-    let env = SameConnectionMvcc::new(":memory:mvcc-stale-statement-active-writer");
-    env.setup_rows_table();
-    stale_statement_keeps_rows_of_active_writer(&env.conn, &env.observer);
+/// Runs the test body in WAL mode and in MVCC mode, each time on a new database
+/// with an empty `rows` table.
+fn run_in_wal_and_mvcc(body: fn(&Arc<Connection>, &Arc<Connection>)) {
+    let wal = SameConnectionWal::new(":memory:wal");
+    wal.setup_rows_table();
+    body(&wal.conn, &wal.observer);
+    let mvcc = SameConnectionMvcc::new(":memory:mvcc");
+    mvcc.setup_rows_table();
+    body(&mvcc.conn, &mvcc.observer);
 }
 
 /// The transaction of a finished MVCC writer stays open while a sibling reads.
