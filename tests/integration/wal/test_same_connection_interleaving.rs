@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use turso_core::{
     ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags, SessionRole, Statement,
-    StepResult,
+    StepResult, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -14,7 +14,7 @@ use crate::common::ExecRows;
 use crate::queued_io::{QueuedIo, QueuedIoOpKind};
 use crate::unreliable_io::{SyncFailure, UnreliableIo};
 
-fn open(io: &Arc<QueuedIo>, path: &str) -> (Arc<Database>, Arc<Connection>) {
+fn open(io: &Arc<impl IO + 'static>, path: &str) -> (Arc<Database>, Arc<Connection>) {
     let db = Database::open_file_with_flags(
         io.clone(),
         path,
@@ -24,10 +24,13 @@ fn open(io: &Arc<QueuedIo>, path: &str) -> (Arc<Database>, Arc<Connection>) {
         Arc::new(SqliteDialect),
     )
     .unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
+    let conn = connect(&db);
     (db, conn)
+}
+
+fn connect(db: &Arc<Database>) -> Arc<Connection> {
+    db.connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap()
 }
 
 fn is_rejected(result: &turso_core::Result<StepResult>) -> bool {
@@ -50,37 +53,56 @@ fn step_to_first_write(io: &QueuedIo, stmt: &mut Statement) {
     }
 }
 
+/// Runs a statement that returns no more rows to its end.
 fn finish(io: &QueuedIo, stmt: &mut Statement) {
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Done => return,
-            StepResult::IO => drop(io.step_one().unwrap()),
-            other => panic!("expected the statement to finish, got {other:?}"),
-        }
-    }
+    assert!(finish_rows(io, stmt).is_empty(), "expected no row");
 }
 
 fn step_to_row(io: &QueuedIo, stmt: &mut Statement) {
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => return,
-            StepResult::IO => drop(io.step_one().unwrap()),
-            other => panic!("expected a row, got {other:?}"),
-        }
-    }
+    let result = step_past_io(io, stmt).unwrap();
+    assert!(matches!(result, StepResult::Row), "got {result:?}");
+}
+
+fn step_to_busy(io: &QueuedIo, stmt: &mut Statement) {
+    let result = step_past_io(io, stmt).unwrap();
+    assert!(matches!(result, StepResult::Busy), "got {result:?}");
 }
 
 /// Runs the statement to its end and returns the first column of its rows.
 fn finish_rows(io: &QueuedIo, stmt: &mut Statement) -> Vec<i64> {
     let mut rows = Vec::new();
     loop {
-        match stmt.step().unwrap() {
+        match step_past_io(io, stmt).unwrap() {
             StepResult::Done => return rows,
             StepResult::Row => rows.push(stmt.row().unwrap().get(0).unwrap()),
-            StepResult::IO => drop(io.step_one().unwrap()),
             other => panic!("expected the statement to finish, got {other:?}"),
         }
     }
+}
+
+/// Steps the statement, and runs the requests that it waits for, until it
+/// returns something other than `IO`.
+fn step_past_io(io: &QueuedIo, stmt: &mut Statement) -> turso_core::Result<StepResult> {
+    loop {
+        match stmt.step() {
+            Ok(StepResult::IO) => drop(io.step_one().unwrap()),
+            result => return result,
+        }
+    }
+}
+
+/// Steps the statement to its I/O point number `wait`, counted from 1. Returns
+/// false if the statement has fewer I/O points.
+fn step_to_wait(io: &QueuedIo, stmt: &mut Statement, wait: usize) -> bool {
+    for waits in 1..=wait {
+        if !matches!(stmt.step().unwrap(), StepResult::IO) {
+            return false;
+        }
+        if waits < wait {
+            io.step_one().unwrap();
+        }
+    }
+    true
 }
 
 /// Two write statements take turns, and one queued request runs between the
@@ -146,9 +168,7 @@ fn reader_ends_while_a_write_transaction_starts() {
                 assert!(matches!(reader.step().unwrap(), StepResult::Done));
             }
 
-            let observer = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
+            let observer = connect(&db);
             if reset_writer {
                 writer.reset().unwrap();
                 // The connection has no open transaction, so it sees the
@@ -224,9 +244,7 @@ fn other_statements_wait_for_a_commit_in_progress() {
             // The connection is back in autocommit mode with no open
             // transaction: another connection sees the next write.
             conn.execute("INSERT INTO seed VALUES (4)").unwrap();
-            let observer = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
+            let observer = connect(&db);
             let rows: Vec<(i64,)> = observer.exec_rows("SELECT count(*) FROM seed");
             assert_eq!(rows, [(main + 1,)], "{other} in {commit}");
         }
@@ -267,9 +285,7 @@ fn reader_that_ends_in_a_commit_keeps_the_transaction() {
                 let io = Arc::new(QueuedIo::new());
                 let path = format!("reader-ends-{insert}-{explicit}-{drop_reader}.db");
                 let (db, conn) = open(&io, &path);
-                let observer = db
-                    .connect(ConnectOpts::new(SessionRole::Superuser))
-                    .unwrap();
+                let observer = connect(&db);
                 for conn in [&conn, &observer] {
                     conn.execute(format!("ATTACH '{path}-aux' AS aux")).unwrap();
                 }
@@ -379,9 +395,7 @@ fn begin_immediate_is_the_one_writer() {
             if !conn.get_auto_commit() {
                 conn.execute("COMMIT").unwrap();
             }
-            let observer = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
+            let observer = connect(&db);
             observer.execute("INSERT INTO t VALUES (1)").unwrap();
         }
     }
@@ -395,9 +409,7 @@ fn open_with_attached(
     table: &str,
 ) -> (Arc<Connection>, Arc<Connection>) {
     let (db, conn) = open(io, path);
-    let observer = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
+    let observer = connect(&db);
     for conn in [&conn, &observer] {
         conn.execute(format!("ATTACH '{path}-aux' AS aux")).unwrap();
         conn.execute(format!("ATTACH '{path}-empty' AS empty"))
@@ -405,6 +417,17 @@ fn open_with_attached(
     }
     conn.execute(format!("CREATE TABLE {table}(x)")).unwrap();
     (conn, observer)
+}
+
+/// Another connection cannot write to a database that `open_with_attached` opens.
+fn assert_databases_are_locked(other: &Arc<Connection>, path: &str) {
+    for schema in ["main", "aux", "empty"] {
+        let result = other.execute(format!("CREATE TABLE {schema}.other(x)"));
+        assert!(
+            matches!(result, Err(LimboError::Busy)),
+            "{path}: {schema} is not locked: {result:?}"
+        );
+    }
 }
 
 /// BEGIN IMMEDIATE uses the transaction of an INSERT that has more rows to
@@ -436,13 +459,7 @@ fn begin_immediate_locks_the_databases_that_the_active_writer_did_not_lock() {
             assert!(!conn.get_auto_commit());
             assert_eq!(finish_rows(&io, &mut insert), [2], "{path}");
 
-            for schema in ["main", "aux", "empty"] {
-                let result = observer.execute(format!("CREATE TABLE {schema}.other(x)"));
-                assert!(
-                    matches!(result, Err(LimboError::Busy)),
-                    "{path}: {schema} is not locked: {result:?}"
-                );
-            }
+            assert_databases_are_locked(&observer, &path);
             if table != "temp.t" {
                 let count: Vec<(i64,)> =
                     observer.exec_rows(&format!("SELECT count(*) FROM {table}"));
@@ -473,14 +490,7 @@ fn reset_while_begin_immediate_uses_the_transaction_of_a_writer() {
                 let mut insert = conn.prepare(insert_sql).unwrap();
                 step_to_row(&io, &mut insert);
                 let mut begin = conn.prepare("BEGIN IMMEDIATE").unwrap();
-                let mut waits = 0;
-                while waits < wait && matches!(begin.step().unwrap(), StepResult::IO) {
-                    waits += 1;
-                    if waits < wait {
-                        io.step_one().unwrap();
-                    }
-                }
-                if waits < wait {
+                if !step_to_wait(&io, &mut begin, wait) {
                     assert!(wait > 1, "{path}: BEGIN never waited for I/O");
                     break;
                 }
@@ -494,13 +504,7 @@ fn reset_while_begin_immediate_uses_the_transaction_of_a_writer() {
                     insert.reset().unwrap();
                     finish(&io, &mut begin);
                     assert!(!conn.get_auto_commit());
-                    for schema in ["main", "aux", "empty"] {
-                        let result = observer.execute(format!("CREATE TABLE {schema}.other(x)"));
-                        assert!(
-                            matches!(result, Err(LimboError::Busy)),
-                            "{path}: {schema} is not locked: {result:?}"
-                        );
-                    }
+                    assert_databases_are_locked(&observer, &path);
                     conn.execute("ROLLBACK").unwrap();
                 }
                 let rows: Vec<(i64,)> = conn.exec_rows(&format!("SELECT x FROM {table}"));
@@ -531,14 +535,7 @@ fn begin_immediate_continues_after_the_active_writer_rolls_back() {
         let conn = observer;
         let mut insert = conn.prepare("INSERT INTO t SELECT x FROM u").unwrap();
         conn.get_pager().clear_page_cache(false);
-        let mut waits = 0;
-        while waits < insert_waits && matches!(insert.step().unwrap(), StepResult::IO) {
-            waits += 1;
-            if waits < insert_waits {
-                io.step_one().unwrap();
-            }
-        }
-        if waits < insert_waits {
+        if !step_to_wait(&io, &mut insert, insert_waits) {
             break;
         }
         let mut begin = conn.prepare("BEGIN IMMEDIATE").unwrap();
@@ -549,13 +546,7 @@ fn begin_immediate_continues_after_the_active_writer_rolls_back() {
         }
         insert.reset().unwrap();
         finish(&io, &mut begin);
-        for schema in ["main", "aux", "empty"] {
-            let result = setup.execute(format!("CREATE TABLE {schema}.other(x)"));
-            assert!(
-                matches!(result, Err(LimboError::Busy)),
-                "{path}: {schema} is not locked: {result:?}"
-            );
-        }
+        assert_databases_are_locked(&setup, &path);
         conn.execute("INSERT INTO t VALUES (3)").unwrap();
         conn.execute("COMMIT").unwrap();
         let rows: Vec<(i64,)> = setup.exec_rows("SELECT x FROM t");
@@ -581,13 +572,7 @@ fn busy_begin_immediate_locks_again_after_the_active_writer_commits() {
         let mut insert = conn.prepare(insert_sql).unwrap();
         step_to_row(&io, &mut insert);
         let mut begin = conn.prepare("BEGIN IMMEDIATE").unwrap();
-        loop {
-            match begin.step().unwrap() {
-                StepResult::Busy => break,
-                StepResult::IO => drop(io.step_one().unwrap()),
-                other => panic!("expected busy, got {other:?}"),
-            }
-        }
+        step_to_busy(&io, &mut begin);
         assert_eq!(finish_rows(&io, &mut insert), [2]);
         assert!(conn.get_auto_commit());
         blocker.execute("COMMIT").unwrap();
@@ -635,9 +620,7 @@ fn statements_wait_for_the_same_header_page() {
             let (db, conn) = open(&io, &format!("header-page-{case}-{reset_first}.db"));
             conn.execute("CREATE TABLE t(x)").unwrap();
             conn.execute("INSERT INTO t VALUES (1)").unwrap();
-            let other = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
+            let other = connect(&db);
             other.execute("INSERT INTO t VALUES (2)").unwrap();
 
             let mut first_stmt = conn.prepare(first).unwrap();
@@ -653,13 +636,12 @@ fn statements_wait_for_the_same_header_page() {
             }
             for (sql, stmt) in [(second, &mut second_stmt), (first, &mut first_stmt)] {
                 loop {
-                    match stmt.step().unwrap() {
+                    match step_past_io(&io, stmt).unwrap() {
                         StepResult::Done => break,
                         StepResult::Row => {
                             let count = stmt.row().unwrap().get::<i64>(0).unwrap();
                             assert!((2..=3).contains(&count), "{sql} counted {count}");
                         }
-                        StepResult::IO => drop(io.step_one().unwrap()),
                         result => panic!("{sql}: unexpected result {result:?}"),
                     }
                 }
@@ -684,9 +666,7 @@ fn page_cache_is_cleared_while_a_statement_reads_the_header_page() {
         let (db, conn) = open(&io, &format!("header-page-cleared-{next}.db"));
         conn.execute("CREATE TABLE t(x)").unwrap();
         conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
-        let other = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
+        let other = connect(&db);
 
         let mut first = conn.prepare(select).unwrap();
         assert!(matches!(first.step().unwrap(), StepResult::Row));
@@ -717,9 +697,7 @@ fn busy_begin_immediate_is_the_one_writer() {
         let io = Arc::new(QueuedIo::new());
         let path = format!("busy-begin-immediate-{retry}.db");
         let (db, conn) = open(&io, &path);
-        let blocker = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
+        let blocker = connect(&db);
         for conn in [&conn, &blocker] {
             conn.execute(format!("ATTACH '{path}-aux' AS aux")).unwrap();
         }
@@ -729,13 +707,7 @@ fn busy_begin_immediate_is_the_one_writer() {
         blocker.execute("INSERT INTO aux.seed VALUES (1)").unwrap();
 
         let mut begin = conn.prepare("BEGIN IMMEDIATE").unwrap();
-        loop {
-            match begin.step().unwrap() {
-                StepResult::Busy => break,
-                StepResult::IO => drop(io.step_one().unwrap()),
-                other => panic!("expected busy, got {other:?}"),
-            }
-        }
+        step_to_busy(&io, &mut begin);
         let mut insert = conn.prepare("INSERT INTO seed VALUES (1)").unwrap();
         let result = insert.step();
         assert!(is_rejected(&result), "INSERT got {result:?}");
@@ -768,36 +740,23 @@ fn select_while_a_write_transaction_starts() {
         (&[], "BEGIN IMMEDIATE"),
     ];
     for (case, (setup, start)) in starts.into_iter().enumerate() {
-        let mut delay = 0;
-        loop {
+        for wait in 1.. {
             let io = Arc::new(QueuedIo::new());
-            let (_db, conn) = open(&io, &format!("select-and-start-{case}-{delay}.db"));
+            let (_db, conn) = open(&io, &format!("select-and-start-{case}-{wait}.db"));
             for sql in setup {
                 conn.execute(sql).unwrap();
             }
             let mut start_stmt = conn.prepare(start).unwrap();
             let mut select = conn.prepare("SELECT * FROM sqlite_schema").unwrap();
-            let mut done = false;
-            for turn in 0..=delay {
-                done = matches!(start_stmt.step().unwrap(), StepResult::Done);
-                if done {
-                    break;
-                }
-                if turn < delay {
-                    io.step_one().unwrap();
-                }
-            }
-            if done {
+            if !step_to_wait(&io, &mut start_stmt, wait) {
+                assert!(wait > 2, "{start} never waited for I/O");
                 break;
             }
-            loop {
-                match select.step() {
-                    Ok(StepResult::Done) => break,
-                    Ok(StepResult::IO) => drop(io.step_one().unwrap()),
-                    // The write is in its commit already.
-                    Err(LimboError::StatementsInProgress(_)) => break,
-                    result => panic!("SELECT in {start} after {delay}: {result:?}"),
-                }
+            match step_past_io(&io, &mut select) {
+                Ok(StepResult::Done) => {}
+                // The write is in its commit already.
+                Err(LimboError::StatementsInProgress(_)) => {}
+                result => panic!("SELECT in {start} at I/O point {wait}: {result:?}"),
             }
             drop(select);
             finish(&io, &mut start_stmt);
@@ -807,9 +766,7 @@ fn select_while_a_write_transaction_starts() {
             }
             conn.execute("CREATE TABLE IF NOT EXISTS t(x)").unwrap();
             conn.execute("INSERT INTO t VALUES (1)").unwrap();
-            delay += 1;
         }
-        assert!(delay > 1, "{start} never waited for I/O");
     }
 }
 
@@ -828,13 +785,9 @@ fn commit_while_a_write_transaction_starts() {
             let mut end_stmt = conn.prepare(end).unwrap();
             let result = end_stmt.step();
             assert!(is_rejected(&result), "{end} in {start}: {result:?}");
-            loop {
-                match start_stmt.step() {
-                    Ok(StepResult::IO) => drop(io.step_one().unwrap()),
-                    Ok(StepResult::Done) => break,
-                    Err(LimboError::TransactionAlreadyActive) => break,
-                    result => panic!("{start}: {result:?}"),
-                }
+            match step_past_io(&io, &mut start_stmt) {
+                Ok(StepResult::Done) | Err(LimboError::TransactionAlreadyActive) => {}
+                result => panic!("{start}: {result:?}"),
             }
             drop(end_stmt);
             conn.execute(end).unwrap();
@@ -861,9 +814,7 @@ fn reset_while_a_write_transaction_starts() {
             finish(&io, &mut next_stmt);
             conn.execute("COMMIT").unwrap();
 
-            let observer = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
+            let observer = connect(&db);
             let rows: Vec<(i64,)> = observer.exec_rows("SELECT count(*) FROM sqlite_schema");
             assert_eq!(rows, [(i64::from(next.starts_with("CREATE")),)]);
             observer.execute("CREATE TABLE v(x)").unwrap();
@@ -891,9 +842,7 @@ fn reset_while_a_write_transaction_starts_keeps_a_reader() {
         finish(&io, &mut reader);
 
         conn.execute("CREATE TABLE u(x)").unwrap();
-        let observer = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
+        let observer = connect(&db);
         observer.execute("INSERT INTO u VALUES (1)").unwrap();
     }
 }
@@ -915,9 +864,7 @@ fn failed_read_keeps_the_transaction_of_a_write() {
                 setup.execute("INSERT INTO u VALUES (1), (2)").unwrap();
 
                 // The page cache of a new connection is empty.
-                let conn = db
-                    .connect(ConnectOpts::new(SessionRole::Superuser))
-                    .unwrap();
+                let conn = connect(&db);
                 let mut insert = conn.prepare("INSERT INTO t VALUES (1)").unwrap();
                 let mut select = conn.prepare("SELECT x FROM u").unwrap();
                 conn.get_pager().clear_page_cache(false);
@@ -973,9 +920,7 @@ fn failed_read_keeps_the_transaction_of_a_write() {
                 } else if explicit {
                     kept = false;
                 }
-                let observer = db
-                    .connect(ConnectOpts::new(SessionRole::Superuser))
-                    .unwrap();
+                let observer = connect(&db);
                 let rows: Vec<(i64,)> = observer.exec_rows("SELECT count(*) FROM t");
                 assert_eq!(rows, [(i64::from(kept),)], "{path}");
                 // The connection holds no lock.
@@ -1015,9 +960,7 @@ fn failed_read_keeps_the_snapshot_of_a_reader() {
 
     let pager = conn.get_pager();
     assert!(pager.holds_read_lock());
-    let observer = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
+    let observer = connect(&db);
     observer.execute("INSERT INTO t VALUES (3)").unwrap();
     assert_eq!(finish_rows(&io, &mut reader), [2]);
     assert!(!pager.holds_read_lock());
@@ -1041,9 +984,7 @@ fn reader_that_ends_in_its_scan_keeps_the_snapshot_of_a_reader() {
         }
 
         // The page cache of a new connection is empty.
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
+        let conn = connect(&db);
         let mut reader = conn.prepare("SELECT length(x) FROM t").unwrap();
         let mut ending = conn.prepare("SELECT length(x) FROM u").unwrap();
         for stmt in [&mut reader, &mut ending] {
@@ -1065,9 +1006,7 @@ fn reader_that_ends_in_its_scan_keeps_the_snapshot_of_a_reader() {
         }
         assert!(conn.get_pager().holds_read_lock(), "{end}");
 
-        let other = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
+        let other = connect(&db);
         other.execute("DELETE FROM t WHERE rowid > 5").unwrap();
         let _ = other.execute("PRAGMA wal_checkpoint(TRUNCATE)");
         assert_eq!(finish_rows(&io, &mut reader), [3000; 49], "{end}");
@@ -1104,9 +1043,7 @@ fn write_that_ends_before_it_writes_keeps_the_snapshot_of_a_reader() {
         assert!(pager.holds_read_lock());
         assert!(!pager.holds_write_lock());
 
-        let other = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
+        let other = connect(&db);
         other.execute("INSERT INTO t VALUES (4)").unwrap();
         assert_eq!(finish_rows(&io, &mut reader), [2]);
         assert!(!pager.holds_read_lock());
@@ -1125,23 +1062,9 @@ fn failed_commit_rolls_back_while_a_reader_is_open() {
         let path = dir.path().join("main.db");
         let aux_path = dir.path().join("aux.db");
         let (path, aux_path) = (path.to_str().unwrap(), aux_path.to_str().unwrap());
-        let db = Database::open_file_with_flags(
-            io.clone(),
-            path,
-            OpenFlags::default(),
-            DatabaseOpts::new().with_attach(true),
-            None,
-            Arc::new(SqliteDialect),
-        )
-        .unwrap();
-        let connect = || {
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
-            conn.execute(format!("ATTACH '{aux_path}' AS aux")).unwrap();
-            conn
-        };
-        let conn = connect();
+        let (db, conn) = open(&io, path);
+        let attach = format!("ATTACH '{aux_path}' AS aux");
+        conn.execute(&attach).unwrap();
         // Without this, a failed fsync panics.
         conn.execute("PRAGMA data_sync_retry = 1").unwrap();
         conn.execute("CREATE TABLE seed(x)").unwrap();
@@ -1161,7 +1084,9 @@ fn failed_commit_rolls_back_while_a_reader_is_open() {
         );
         drop(reader);
 
-        for conn in [connect(), conn] {
+        let observer = connect(&db);
+        observer.execute(&attach).unwrap();
+        for conn in [observer, conn] {
             let rows: Vec<(i64,)> = conn.exec_rows(&format!("SELECT x FROM {table} WHERE x < 4"));
             assert_eq!(rows, [(1,), (2,)], "{table}");
             conn.execute(format!("INSERT INTO {table} VALUES (4)"))
@@ -1192,13 +1117,7 @@ fn failed_spill_in_a_select_prevents_the_commit() {
                 "INSERT INTO t SELECT randomblob(3000) FROM generate_series(1, 100) RETURNING 1",
             )
             .unwrap();
-        loop {
-            match insert.step().unwrap() {
-                StepResult::Row => break,
-                StepResult::IO => drop(io.step_one().unwrap()),
-                other => panic!("unexpected result {other:?}"),
-            }
-        }
+        step_to_row(&io, &mut insert);
 
         let mut select = conn.prepare("SELECT count(x) FROM u").unwrap();
         loop {
@@ -1216,9 +1135,8 @@ fn failed_spill_in_a_select_prevents_the_commit() {
         assert_eq!(conn.get_auto_commit(), !explicit);
 
         let mut result = loop {
-            match insert.step() {
+            match step_past_io(&io, &mut insert) {
                 Ok(StepResult::Row) => {}
-                Ok(StepResult::IO) => drop(io.step_one().unwrap()),
                 Ok(StepResult::Done) => break Ok(()),
                 Ok(other) => panic!("unexpected result {other:?}"),
                 Err(err) => break Err(err),
@@ -1234,9 +1152,7 @@ fn failed_spill_in_a_select_prevents_the_commit() {
         );
 
         assert!(conn.get_auto_commit());
-        let observer = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
+        let observer = connect(&db);
         for conn in [&observer, &conn] {
             let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM t");
             assert_eq!(rows, [(0,)]);
