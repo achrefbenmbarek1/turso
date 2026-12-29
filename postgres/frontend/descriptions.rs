@@ -43,7 +43,7 @@ const PG_PROC_OID: i64 = <turso_pg_catalog::PgProc as turso_pg_catalog::CatalogT
 use crate::attributes::AttrNumber;
 use crate::catalog_table::Catalog;
 use crate::catalog_writer::CatalogWriter;
-use crate::classes::{class_catalog, RelationClass};
+use crate::classes::{class_catalog, ClassCatalog, RelationClass};
 use crate::error::{not_supported, sqlstate_error};
 use crate::namespace::acl::check_schema_usage;
 use crate::namespace::namespace_oid;
@@ -274,6 +274,35 @@ fn lookup_relation<'a>(
     schema_name: Option<&str>,
     name: &str,
 ) -> Result<Option<(NamespaceId, &'a RelationClass)>> {
+    lookup_class(conn, schema, schema_name, name, ClassCatalog::get_by_name)
+}
+
+/// [`lookup_relation`] by the PostgreSQL name of the relation. It also finds the index of
+/// a PRIMARY KEY or UNIQUE constraint, which the engine's schema has under another name.
+pub(crate) fn lookup_relation_by_relname<'a>(
+    conn: &Arc<Connection>,
+    schema: &'a Schema,
+    schema_name: Option<&str>,
+    name: &str,
+) -> Result<Option<(NamespaceId, &'a RelationClass)>> {
+    lookup_class(
+        conn,
+        schema,
+        schema_name,
+        name,
+        ClassCatalog::get_by_relname,
+    )
+}
+
+/// The first relation that `class_named` finds for `name`, in `schema_name` or else in
+/// the namespaces of the search path. See [`lookup_relation`] for the errors.
+fn lookup_class<'a>(
+    conn: &Arc<Connection>,
+    schema: &'a Schema,
+    schema_name: Option<&str>,
+    name: &str,
+    class_named: fn(&'a ClassCatalog, NamespaceId, &str) -> Option<&'a RelationClass>,
+) -> Result<Option<(NamespaceId, &'a RelationClass)>> {
     match schema_name {
         Some(schema_name) => {
             if !crate::catalog::namespace_exists(conn, schema_name) {
@@ -288,7 +317,7 @@ fn lookup_relation<'a>(
     let classes = class_catalog(schema);
     Ok(lookup_namespaces(conn, schema_name)
         .into_iter()
-        .find_map(|namespace| Some((namespace, classes?.get_by_name(namespace, name)?))))
+        .find_map(|namespace| Some((namespace, class_named(classes?, namespace, name)?))))
 }
 
 /// The namespaces of the main database that a relation of `schema_name`, or
@@ -338,7 +367,7 @@ fn is_constraint_index(schema: &Schema, namespaces: &[NamespaceId], name: &str) 
 
 /// Fails unless the current role has the privileges of the owner of
 /// `class`, which the error names as `kind_name` and its name.
-fn check_owner(
+pub(crate) fn check_owner(
     conn: &Connection,
     schema: &Schema,
     class: &RelationClass,
