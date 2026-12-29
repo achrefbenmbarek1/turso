@@ -240,11 +240,11 @@ fn parse_joins(
 pub(crate) struct CteScope<'a> {
     definitions: Vec<CteDefinition>,
     /// The body of a CTE can name every CTE of the clause, and not only the CTEs before it.
-    /// See [crate::dialect::Dialect::plain_with_query_sees_itself_and_later_queries].
+    /// See [crate::dialect::NameFacts::plain_with_query_sees_itself_and_later_queries].
     bodies_see_all: bool,
     outer: Option<&'a CteScope<'a>>,
     /// The tables of the queries around the query that has the WITH clause.
-    /// See [crate::dialect::Dialect::cte_body_sees_queries_around_its_use].
+    /// See [crate::dialect::NameFacts::cte_body_sees_queries_around_its_use].
     outer_tables: Vec<TableInternalId>,
 }
 
@@ -290,9 +290,9 @@ impl<'a> CteScope<'a> {
     ) -> Result<Self> {
         let bodies_see_all = with.recursive
             || resolver
-                .catalog
-                .dialect
-                .plain_with_query_sees_itself_and_later_queries();
+                .facts()
+                .names
+                .plain_with_query_sees_itself_and_later_queries;
         let mut definitions = Vec::with_capacity(with.ctes.len());
         for cte in with.ctes {
             let name = normalize_ident(binder.rules, cte.tbl_name.as_str());
@@ -626,11 +626,7 @@ fn bind_cte(
         ..*from_scope
     };
     let visible_outer_query_refs: Vec<OuterQueryReference>;
-    let outer_query_refs = if resolver
-        .catalog
-        .dialect
-        .cte_body_sees_queries_around_its_use()
-    {
+    let outer_query_refs = if resolver.facts().names.cte_body_sees_queries_around_its_use {
         outer_query_refs
     } else {
         visible_outer_query_refs = outer_query_refs
@@ -1343,6 +1339,14 @@ fn parse_function_table(
         ));
     }
     let chosen = typing.resolve_call(&mut call, Some(&*table_references))?;
+    if matches!(chosen.kind, crate::dialect::CallKind::Aggregate) {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::AggregateNotAllowed {
+                function: qualified_name.name.as_str(),
+                clause: Some("functions in FROM"),
+            },
+        ));
+    }
     let alias_name = alias
         .as_ref()
         .map(|alias| normalize_ident(resolver.schema().ident_rules(), alias.name().as_str()));
@@ -1352,6 +1356,7 @@ fn parse_function_table(
         qualified_name.name.as_str(),
         alias_name,
         columns.as_deref(),
+        crate::dialect::ExprClauseKind::FromFunction,
         resolver,
         binder,
         table_references,
@@ -1362,6 +1367,7 @@ fn parse_function_table(
 
 /// The scan table for the function call `call`, whose arguments are bound and typed.
 /// - `chosen`: the function that the typer chose.
+/// - `clause`: where the statement has the call, in FROM or in the select list.
 /// - `table_references`: the names that the arguments can read.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn function_scan_table(
@@ -1370,6 +1376,7 @@ pub(super) fn function_scan_table(
     name: &str,
     alias_name: Option<String>,
     columns: Option<&ast::TableCallColumns>,
+    clause: crate::dialect::ExprClauseKind,
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     table_references: &TableReferences,
@@ -1381,7 +1388,7 @@ pub(super) fn function_scan_table(
         // A function that returns one value is a one-row scan.
         crate::dialect::CallKind::Scalar => false,
         crate::dialect::CallKind::Aggregate | crate::dialect::CallKind::Window => {
-            unreachable!("a call with no OVER in FROM is not an aggregate: binding refused it")
+            unreachable!("FROM refuses an aggregate, and a window function needs OVER")
         }
     };
     let mut call = if returns_set {
@@ -1418,7 +1425,7 @@ pub(super) fn function_scan_table(
         tables,
     )?;
     let (table_name, named_columns) =
-        typing.function_columns(&call, name, alias_name.as_deref(), columns, tables)?;
+        typing.function_columns(&call, name, alias_name.as_deref(), columns, clause, tables)?;
     let Expr::Typed(call) = call else {
         unreachable!("finish keeps the node of a call");
     };
@@ -2772,9 +2779,9 @@ fn plan_join_constraint(
     // Ambiguity is detected later during column resolution.
     // The condition can name the tables from `first_visible_table` on.
     let first_visible_table = if resolver
-        .catalog
-        .dialect
-        .join_condition_reads_only_tables_since_comma()
+        .facts()
+        .names
+        .join_condition_reads_only_tables_since_comma
     {
         from_item_start
     } else {

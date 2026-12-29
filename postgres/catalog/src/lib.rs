@@ -55,9 +55,6 @@ mod builtin_catalog;
 mod builtin_rows;
 #[cfg(test)]
 mod cell;
-// The generated file has one constant per line, which rustfmt would split.
-#[rustfmt::skip]
-pub mod errcodes;
 mod float_out;
 mod pinned;
 mod stored_row;
@@ -69,7 +66,7 @@ pub use builtin_catalog::{
 pub use float_out::{float4_text, float8_text, float_numeric_text, printf_g};
 pub use generated::*;
 pub use pinned::PinRule;
-pub use stored_row::StoredValue;
+pub use stored_row::{StoredRow, StoredValue};
 pub use text_out::push_array;
 
 /// The oid of the schema pg_catalog in `pg_namespace`.
@@ -165,19 +162,6 @@ mod tests {
         assert!(
             expected == include_str!("generated.rs"),
             "src/generated.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
-        );
-    }
-
-    #[test]
-    fn the_error_codes_are_what_the_generator_writes() {
-        let expected = turso_pg_catalog_gen::errcodes::generate(
-            include_str!("../upstream/errcodes.txt"),
-            include_str!("../raised-errcodes.txt"),
-        )
-        .unwrap();
-        assert!(
-            expected == include_str!("errcodes.rs"),
-            "src/errcodes.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
         );
     }
 
@@ -563,35 +547,87 @@ mod tests {
         assert_eq!(PgDescription::ROWS.key_range(&[2200, 2615, 0]).len(), 1);
     }
 
-    /// A pg_type row read from the values of a built-in row has its fields, and
-    /// writes the same values.
-    #[test]
-    fn a_stored_type_row_reads_back_the_values_that_it_writes() {
-        fn stored(cell: &Cell) -> StoredValue<'_> {
-            match cell {
-                Cell::Null => StoredValue::Null,
-                Cell::Integer(integer) => StoredValue::Integer(*integer),
-                Cell::Real(real) => StoredValue::Real(*real),
-                Cell::Text(text) => StoredValue::Text(text),
+    fn stored(cell: &Cell) -> StoredValue<'_> {
+        match cell {
+            Cell::Null => StoredValue::Null,
+            Cell::Integer(integer) => StoredValue::Integer(*integer),
+            Cell::Real(real) => StoredValue::Real(*real),
+            Cell::Text(text) => StoredValue::Text(text),
+        }
+    }
+
+    /// The number of the built-in rows of the catalog `$row` that
+    /// `from_values` reads from their values. `$same` tells whether the row
+    /// that was read is the built-in row. A row that was read writes the
+    /// values of the built-in row.
+    macro_rules! rows_read_back {
+        ($row:ident, $table:ident, $catalog:ident, $same:expr) => {{
+            let mut read = 0;
+            for (index, builtin) in $table.iter().enumerate() {
+                let mut cells = Vec::new();
+                $catalog.rows.row(index, &mut cells);
+                let values: Vec<StoredValue> = cells.iter().map(stored).collect();
+                // A row with a list is not read: see `from_values`.
+                let Some(row) = $row::from_values(&values) else {
+                    continue;
+                };
+                read += 1;
+                assert!($same(&row, builtin), "{builtin:?}");
+                let mut written = Vec::new();
+                row.write_values(&mut written);
+                assert_eq!(written, cells, "{builtin:?}");
             }
-        }
-        let mut read = 0;
-        for (index, builtin) in PG_TYPE.iter().enumerate() {
-            let mut cells = Vec::new();
-            PG_TYPE_CATALOG.rows.row(index, &mut cells);
-            let values: Vec<StoredValue> = cells.iter().map(stored).collect();
-            let Some(row) = PgType::from_values(&values) else {
+            read
+        }};
+    }
+
+    /// Each catalog has the same code for a stored row: with texts, without
+    /// texts, with a `float4`, and with a list in each row.
+    #[test]
+    fn a_stored_row_reads_back_the_values_that_it_writes() {
+        let read = rows_read_back!(
+            PgType,
+            PG_TYPE,
+            PG_TYPE_CATALOG,
+            |row: &PgType<String>, builtin: &PgType| {
                 // A stored row cannot hold an aclitem[].
-                assert!(builtin.typacl.is_some(), "{}", builtin.typname);
-                continue;
-            };
-            read += 1;
-            assert_eq!(row.as_ref(), *builtin);
-            let mut written = Vec::new();
-            row.write_values(&mut written);
-            assert_eq!(written, cells, "{}", builtin.typname);
-        }
+                builtin.typacl.is_none() && row.as_ref() == *builtin
+            }
+        );
         assert!(read > 600, "{read} rows were read");
+        let read = rows_read_back!(
+            PgClass,
+            PG_CLASS,
+            PG_CLASS_CATALOG,
+            |row: &PgClass<String>, builtin: &PgClass| {
+                builtin.relacl.is_none() && row.as_ref() == *builtin
+            }
+        );
+        assert!(read > 100, "{read} rows were read");
+        // `pg_depend` has no text, so its struct has one form.
+        let read = rows_read_back!(
+            PgDepend,
+            PG_DEPEND,
+            PG_DEPEND_CATALOG,
+            |row: &PgDepend, builtin: &PgDepend| row == builtin
+        );
+        assert_eq!(read, PG_DEPEND.len());
+        let read = rows_read_back!(
+            PgAm,
+            PG_AM,
+            PG_AM_CATALOG,
+            |row: &PgAm<String>, builtin: &PgAm| row.as_ref() == *builtin
+        );
+        assert_eq!(read, PG_AM.len());
+        // `proargtypes` is a list that is NOT NULL.
+        let read = rows_read_back!(
+            PgProc,
+            PG_PROC,
+            PG_PROC_CATALOG,
+            |_: &PgProc<String>, _: &PgProc| false
+        );
+        assert_eq!(read, 0);
+
         assert_eq!(PgType::from_values(&[StoredValue::Integer(16)]), None);
         assert_eq!(
             column_position(PgType::COLUMNS, "typname"),

@@ -3,14 +3,7 @@
 // This module translates pg_query's PostgreSQL AST into Turso's SQL AST
 // representation, handling the semantic differences between PostgreSQL and SQLite.
 
-use crate::names::{extract_key_columns, is_pg_catalog, schema_qualifier, strip_mangled_prefix};
-use crate::policy_condition::written_condition;
-use crate::ParseError;
-use pg_query::protobuf::JoinType as PgJoinType;
-use pg_query::{NodeRef, ParseResult};
-use turso_ast as ast;
-use turso_ast::GroupBy;
-use turso_pg_catalog::errcodes::{
+use crate::errcodes::{
     ERRCODE_DUPLICATE_ALIAS, ERRCODE_DUPLICATE_COLUMN, ERRCODE_DUPLICATE_OBJECT,
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_COLUMN_REFERENCE,
     ERRCODE_INVALID_GRANT_OPERATION, ERRCODE_INVALID_OBJECT_DEFINITION,
@@ -19,6 +12,14 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_PARAMETER,
     ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
 };
+use crate::names::{extract_key_columns, is_pg_catalog, schema_qualifier, strip_mangled_prefix};
+use crate::pg_query;
+use crate::policy_condition::written_condition;
+use crate::ParseError;
+use pg_query::protobuf::JoinType as PgJoinType;
+use pg_query::{NodeRef, ParseResult};
+use turso_ast as ast;
+use turso_ast::GroupBy;
 
 mod type_names;
 
@@ -92,18 +93,26 @@ pub struct PostgreSQLTranslator {
     existing_generated_columns: Vec<String>,
     /// None when nothing is known about the schema, as in tests.
     constraint_name_use: Option<ConstraintNameCheck>,
-    /// Whether the translator refuses a UNIQUE constraint that names a column
-    /// twice.
-    refuses_repeated_unique_column: bool,
     /// True when CREATE TABLE drops a UNIQUE constraint that repeats the PRIMARY KEY columns.
     merges_unique_with_primary_key: bool,
     /// The types that PREPARE declares for `$1`, `$2` and so on.
     parameter_types: Vec<ast::Type>,
+    /// Whether a table that is written without a schema is a table of pg_catalog.
+    tables_are_catalogs: bool,
 }
 
 impl PostgreSQLTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// For the body of a built-in SQL function, which names a table of pg_catalog without the
+    /// schema and each other table with it.
+    pub fn for_built_in_function() -> Self {
+        Self {
+            tables_are_catalogs: true,
+            ..Self::default()
+        }
     }
 
     /// Sets the types that PREPARE declares for `$1`, `$2` and so on. Later ones have no type.
@@ -140,17 +149,6 @@ impl PostgreSQLTranslator {
         self
     }
 
-    /// A translator that refuses a UNIQUE constraint that names a column twice,
-    /// as PostgreSQL does.
-    ///
-    /// Only the translator of the statements that a client sends makes this
-    /// check. A table that an older version stored can have such a constraint.
-    /// The schema load translates that table again, and the load must not fail.
-    pub fn with_repeated_unique_column_check(mut self) -> Self {
-        self.refuses_repeated_unique_column = true;
-        self
-    }
-
     /// Drops each UNIQUE constraint that repeats the PRIMARY KEY, as PostgreSQL does.
     /// Example: `CREATE TABLE t (a int PRIMARY KEY UNIQUE)` creates one index.
     /// Only for statements: in stored text, such a constraint came from ALTER TABLE and must stay.
@@ -181,7 +179,7 @@ impl PostgreSQLTranslator {
             .filter(|a| !a.aliasname.is_empty())
             .map(|a| exact_name(&a.aliasname));
         let schema = if range_var.schemaname.is_empty() {
-            is_catalog_table_name(name.as_str()).then_some("main")
+            self.tables_are_catalogs.then_some("main")
         } else {
             Some(schema_qualifier(&range_var.schemaname)?)
         };
@@ -581,8 +579,9 @@ impl PostgreSQLTranslator {
                                 } else {
                                     Some(exact_name(constraint.conname.clone()))
                                 },
-                                constraint: self
-                                    .unique_constraint(&extract_key_columns(&constraint.keys)?)?,
+                                constraint: Self::unique_constraint(&extract_key_columns(
+                                    &constraint.keys,
+                                )?),
                             });
                         }
                         ConstrType::ConstrForeign => {
@@ -1579,7 +1578,7 @@ impl PostgreSQLTranslator {
             ConstrType::ConstrUnique => {
                 let columns = extract_key_columns(&constraint.keys)?;
                 (
-                    self.unique_constraint(&columns)?,
+                    Self::unique_constraint(&columns),
                     Some(columns.join("_")),
                     "key",
                 )
@@ -1683,21 +1682,9 @@ impl PostgreSQLTranslator {
         name
     }
 
-    /// The engine's UNIQUE table constraint on `columns`. With
-    /// `with_repeated_unique_column_check`, a column that `columns` names twice
-    /// is an error, as in PostgreSQL.
-    fn unique_constraint(&self, columns: &[String]) -> Result<ast::TableConstraint, ParseError> {
-        if self.refuses_repeated_unique_column {
-            for (position, column) in columns.iter().enumerate() {
-                if columns[..position].iter().any(|earlier| earlier == column) {
-                    return Err(ParseError::sqlstate(
-                        ERRCODE_DUPLICATE_COLUMN,
-                        format!("column \"{column}\" appears twice in unique constraint"),
-                    ));
-                }
-            }
-        }
-        Ok(ast::TableConstraint::Unique {
+    /// The engine's UNIQUE table constraint on `columns`.
+    fn unique_constraint(columns: &[String]) -> ast::TableConstraint {
+        ast::TableConstraint::Unique {
             columns: columns
                 .iter()
                 .map(|column| ast::SortedColumn {
@@ -1707,7 +1694,7 @@ impl PostgreSQLTranslator {
                 })
                 .collect(),
             conflict_clause: None,
-        })
+        }
     }
 
     /// The name of the constraint of type `contype` that ALTER TABLE ADD
@@ -2035,16 +2022,6 @@ impl PostgreSQLTranslator {
                 ));
             };
             reject_index_elem_clauses(elem, "CREATE INDEX")?;
-            // FIXME(pg-collation): PostgreSQL accepts `CREATE INDEX ON t (a COLLATE "C")`
-            // (pg_index.indcollation). Here a key has only its column's collation.
-            if !elem.collation.is_empty()
-                || matches!(
-                    elem.expr.as_deref().and_then(|expr| expr.node.as_ref()),
-                    Some(Node::CollateClause(_))
-                )
-            {
-                return Err(ParseError::not_supported("COLLATE in an index key"));
-            }
             let expr = if !elem.name.is_empty() {
                 ast::Expr::Id(exact_name(&elem.name))
             } else if let Some(ref expr_node) = elem.expr {
@@ -2055,7 +2032,11 @@ impl PostgreSQLTranslator {
                     "CREATE INDEX: index element has no name or expression",
                 ));
             };
-            let expr = Box::new(expr);
+            // `s COLLATE "C"` is the key `s` in the order of "C".
+            let expr = match elem.collation.as_slice() {
+                [] => Box::new(expr),
+                names => Box::new(ast::Expr::Collate(Box::new(expr), collation_name(names)?)),
+            };
 
             let order = match pg_query::protobuf::SortByDir::try_from(elem.ordering) {
                 Ok(pg_query::protobuf::SortByDir::SortbyAsc) => Some(ast::SortOrder::Asc),
@@ -3901,7 +3882,7 @@ impl PostgreSQLTranslator {
         Ok(unresolved(ast::Unresolved::Array(elements)))
     }
 
-    /// Translates subscripts and slices: `a[1]`, `a[1:2]`, `a[1][2]`.
+    /// Translates subscripts, slices and fields: `a[1]`, `a[1:2]`, `a[1][2]`, `(t).a[1]`.
     #[inline(never)]
     fn translate_indirection(
         &self,
@@ -3930,12 +3911,19 @@ impl PostgreSQLTranslator {
                     upper: bound(&item.uidx)?,
                     slice: item.is_slice,
                 }),
-                Some(Node::String(_)) => {
-                    // FIXME(pg-field-select): the AST has no node for `(x).f`.
-                    // `Expr::Qualified(x, f)` reads `x` as a table, not as a column.
-                    return Err(ParseError::not_supported(
-                        "the selection of a field of a composite value",
-                    ));
+                Some(Node::String(field)) => {
+                    // FIXME(pg-field-select): PostgreSQL finds the system columns of a table
+                    // too: `(t).ctid`. The engine has none of them.
+                    if is_system_column(&field.sval) {
+                        return Err(ParseError::not_supported(format!(
+                            "the selection of the field {} of a row",
+                            field.sval
+                        )));
+                    }
+                    expr = unresolved(ast::Unresolved::FieldSelect {
+                        base: subscripted(expr, std::mem::take(&mut indices)),
+                        field: field.sval.clone(),
+                    });
                 }
                 Some(Node::AStar(_)) => {
                     return Err(ParseError::not_supported(
@@ -3949,13 +3937,7 @@ impl PostgreSQLTranslator {
                 }
             }
         }
-        if !indices.is_empty() {
-            expr = unresolved(ast::Unresolved::Subscript {
-                base: expr,
-                indices,
-            });
-        }
-        Ok(expr)
+        Ok(subscripted(expr, indices))
     }
 
     /// Translates a constant. A number keeps the scanner's text, so the typer types it as
@@ -4230,7 +4212,9 @@ impl PostgreSQLTranslator {
                 .map(|window| self.translate_window_def(window).map(Box::new))
                 .transpose()?,
         };
-        if func_call.agg_star {
+        // With WITHIN GROUP, `f(*)` is `f()`: `mode(*) WITHIN GROUP (ORDER BY x)` runs, and
+        // `count(*) WITHIN GROUP (ORDER BY x)` fails with 42809.
+        if func_call.agg_star && !func_call.agg_within_group {
             return Ok(ast::Expr::FunctionCallStar {
                 name,
                 filter_over,
@@ -6906,7 +6890,7 @@ fn reject_system_column_name(name: &str) -> Result<(), ParseError> {
 }
 
 /// Whether `name` is a PostgreSQL system column.
-fn is_system_column(name: &str) -> bool {
+pub fn is_system_column(name: &str) -> bool {
     matches!(
         name,
         "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax"
@@ -9575,6 +9559,14 @@ fn refuse_star_to_expand(node: &pg_query::protobuf::Node, place: &str) -> Result
 /// Wraps `node` in `ast::Expr::Unresolved`, which the typer replaces with a typed node.
 fn unresolved(node: ast::Unresolved) -> ast::Expr {
     ast::Expr::Unresolved(Box::new(node))
+}
+
+/// `base[..][..]`, or `base` when it has no subscripts.
+fn subscripted(base: ast::Expr, indices: Vec<ast::SubscriptIndex>) -> ast::Expr {
+    if indices.is_empty() {
+        return base;
+    }
+    unresolved(ast::Unresolved::Subscript { base, indices })
 }
 
 /// Whether a call has VARIADIC, `*`, DISTINCT, ORDER BY, WITHIN GROUP, FILTER or OVER.
@@ -12482,10 +12474,7 @@ mod tests {
             "an operator class in CREATE INDEX",
         );
         assert_translates("CREATE INDEX i ON t (a DESC NULLS LAST, (lower(b)))");
-        assert_not_supported(
-            "CREATE INDEX i ON t (a COLLATE \"en_US\")",
-            "COLLATE in an index key",
-        );
+        assert_translates("CREATE INDEX i ON t (a COLLATE \"en_US\")");
     }
 
     #[test]
@@ -13272,7 +13261,7 @@ mod tests {
                 "GRANT SELECT ON pg_class, pg_catalog.pg_roles, information_schema.schemata TO r"
             ),
             vec![
-                "main.pg_class",
+                "pg_class",
                 "main.pg_roles",
                 "main.pg_information_schema_schemata"
             ]
