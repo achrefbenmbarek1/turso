@@ -23,9 +23,9 @@ use crate::session::{Session, Stop};
 /// The time between two tries to connect to the server.
 const CONNECT_PAUSE: Duration = Duration::from_millis(200);
 
-/// The number of times that the check after the faults starts again when
-/// the server stops during the check.
-const CHECK_RESTARTS: usize = 3;
+/// The number of times that a command starts again when the server stops
+/// while the command runs.
+const COMMAND_RESTARTS: usize = 3;
 
 /// A client waits this time for the answer to a request. A server that a
 /// fault stops can go away without an end of its connections, and a server
@@ -228,30 +228,7 @@ async fn run_client(opts: ClientOpts) -> ExitCode {
     }
     let mut rng = CommandRng::new(opts.seed.unwrap_or_else(rand::random));
     let label = opts.command.label(&mut rng);
-    let deadline = Instant::now() + Duration::from_secs(opts.connect_timeout);
-    let mut result = match &opts.command {
-        Command::EventuallyCheck => {
-            let result = check_after_faults(&opts.server, &mut rng, &label, deadline).await;
-            if let Err(Stop::Disconnected(cause)) = &result {
-                turso_macros::turso_assert_unreachable!("the stress server does not answer after the faults stopped", { "cause": cause });
-            }
-            result
-        }
-        command => run_command(command, &opts.server, &mut rng, &label, deadline).await,
-    };
-    if matches!(opts.command, Command::CrashServer { .. }) && result.is_ok() {
-        // The server starts again after the stop. The check shows that Turso
-        // recovers the database of a process that stopped without a close.
-        result = run_command(
-            &Command::IntegrityCheck,
-            &opts.server,
-            &mut rng,
-            &label,
-            deadline,
-        )
-        .await;
-    }
-    match result {
+    match run_with_checks(&opts, &mut rng, &label).await {
         Ok(()) => {
             println!("{label}: done");
             ExitCode::SUCCESS
@@ -273,29 +250,61 @@ async fn run_client(opts: ClientOpts) -> ExitCode {
     }
 }
 
-/// Run the check after the faults. The faults stopped, so the server must
-/// answer. It can need some time to start again after the last fault.
-async fn check_after_faults(
+/// Run the command of the client, and the checks that go with it.
+async fn run_with_checks(opts: &ClientOpts, rng: &mut CommandRng, label: &str) -> Result<(), Stop> {
+    let connect_timeout = Duration::from_secs(opts.connect_timeout);
+    let address = &opts.server;
+    match &opts.command {
+        // The faults stopped, so the server must answer.
+        Command::EventuallyCheck => {
+            let result =
+                run_after_server_stop(&opts.command, address, rng, label, connect_timeout).await;
+            if let Err(Stop::Disconnected(cause)) = &result {
+                turso_macros::turso_assert_unreachable!("the stress server does not answer after the faults stopped", { "cause": cause });
+            }
+            result
+        }
+        Command::CrashServer { .. } => {
+            let deadline = Instant::now() + connect_timeout;
+            run_command(&opts.command, address, rng, label, deadline).await?;
+            // The server starts again after the stop. The check shows that
+            // Turso recovers the database of a process that stopped without
+            // a close.
+            let check = Command::IntegrityCheck;
+            run_after_server_stop(&check, address, rng, label, connect_timeout).await
+        }
+        command => {
+            let deadline = Instant::now() + connect_timeout;
+            run_command(command, address, rng, label, deadline).await
+        }
+    }
+}
+
+/// Run a command on a server that a fault or a request stopped a short time
+/// before. The server needs some time to start again. The connection of the
+/// command can also go to the process that stops, and that process ends it.
+/// Thus the command runs again if it loses its connection.
+async fn run_after_server_stop(
+    command: &Command,
     address: &str,
     rng: &mut CommandRng,
     label: &str,
-    deadline: Instant,
+    connect_timeout: Duration,
 ) -> Result<(), Stop> {
-    let command = Command::EventuallyCheck;
-    let mut result = run_command(&command, address, rng, label, deadline).await;
-    // The last fault can stop the server after the check connects. A server
-    // that stops again and again stops because of the check, for example on
-    // an engine bug that it reported. Each new server process writes the
-    // catalog of all its assertions to the output of Antithesis, so the
-    // number of tries has a limit.
+    let deadline = Instant::now() + connect_timeout;
+    let mut result = run_command(command, address, rng, label, deadline).await;
+    // A server that stops again and again stops because of the command, for
+    // example on an engine bug that it reported. Each new server process
+    // writes the catalog of all its assertions to the output of Antithesis,
+    // so the number of tries has a limit.
     let mut restarts = 0;
     while matches!(result, Err(Stop::Disconnected(_)))
-        && restarts < CHECK_RESTARTS
+        && restarts < COMMAND_RESTARTS
         && Instant::now() < deadline
     {
         restarts += 1;
         tokio::time::sleep(CONNECT_PAUSE).await;
-        result = run_command(&command, address, rng, label, deadline).await;
+        result = run_command(command, address, rng, label, deadline).await;
     }
     result
 }
@@ -394,13 +403,15 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::TcpListener;
 
     use super::{
-        check_after_faults, fault_signal, first_start, serve_connection, Client, CHECK_RESTARTS,
-        SESSION_IDLE_LIMIT,
+        fault_signal, first_start, run_after_server_stop, run_with_checks, serve_connection,
+        Client, COMMAND_RESTARTS, SESSION_IDLE_LIMIT,
     };
     use crate::commands::{self, Command};
+    use crate::opts::ClientOpts;
     use crate::protocol::{Check, Request, Response, TxMode, Value};
     use crate::rng::CommandRng;
     use crate::server::Server;
@@ -607,6 +618,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_check_after_a_server_stop_runs_again_if_its_connection_breaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("test.db");
+        let server = Server::new(db_file.to_str().unwrap().to_string(), true).unwrap();
+        let mut rng = CommandRng::new(7);
+        let mut session = Session::local(&server, "setup");
+        commands::run(&setup_command(&[]), &mut session, &mut rng, "setup")
+            .await
+            .unwrap();
+        session.close().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            // The first connection asks for the stop. A server that stops
+            // ends the connection without an answer.
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(stream).lines();
+            for _message in ["hello", "request"] {
+                lines.next_line().await.unwrap();
+            }
+            drop(lines);
+            // The second connection goes to the process that stops.
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+            // The next server process has the connections after that.
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let server = server.clone();
+                tokio::spawn(
+                    async move { serve_connection(&server, stream, SESSION_IDLE_LIMIT).await },
+                );
+            }
+        });
+        let opts = client_opts(&[
+            "--server",
+            &address,
+            "--connect-timeout",
+            "5",
+            "crash-server",
+            "--one-in",
+            "1",
+            "--min-uptime",
+            "0",
+        ]);
+
+        let result = run_with_checks(&opts, &mut rng, "crash").await;
+
+        assert!(result.is_ok(), "{result:?}");
+        let sql_log = std::fs::read_to_string(dir.path().join("test.db.sql")).unwrap();
+        assert!(sql_log.contains("PRAGMA integrity_check;"), "{sql_log}");
+    }
+
+    #[tokio::test]
     async fn the_check_after_the_faults_stops_if_the_server_stops_again_and_again() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -620,12 +684,13 @@ mod tests {
             }
         });
         let mut rng = CommandRng::new(7);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let command = Command::EventuallyCheck;
+        let timeout = Duration::from_secs(10);
 
-        let result = check_after_faults(&address, &mut rng, "check", deadline).await;
+        let result = run_after_server_stop(&command, &address, &mut rng, "check", timeout).await;
 
         assert!(matches!(result, Err(Stop::Disconnected(_))), "{result:?}");
-        assert_eq!(connections.load(Ordering::SeqCst), CHECK_RESTARTS + 1);
+        assert_eq!(connections.load(Ordering::SeqCst), COMMAND_RESTARTS + 1);
     }
 
     #[test]
@@ -683,12 +748,19 @@ mod tests {
     }
 
     fn setup_command(args: &[&str]) -> Command {
+        let mut all = vec!["setup"];
+        all.extend(args);
+        client_opts(&all).command
+    }
+
+    /// Give the options of `turso_stress client` with these arguments.
+    fn client_opts(args: &[&str]) -> ClientOpts {
         use clap::Parser;
 
-        let mut all = vec!["turso_stress", "client", "setup"];
+        let mut all = vec!["turso_stress", "client"];
         all.extend(args);
         match crate::opts::Opts::parse_from(all).mode {
-            Some(crate::opts::Mode::Client(client)) => client.command,
+            Some(crate::opts::Mode::Client(client)) => client,
             _ => panic!("the arguments select the client mode"),
         }
     }
