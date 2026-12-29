@@ -59,7 +59,9 @@ To add a variant, add a `first_` file. To add a test command, do these steps:
 1. Add a variant to `Command` in `testing/stress/commands.rs`.
 2. Add a script that runs the command.
 3. Add the command to `PARALLEL_COMMANDS` or `SERIAL_COMMANDS` in `testing/stress/local.rs`. The local mode runs only
-   the commands of these two lists. A test fails if a command is in no list.
+   the commands of these two lists. A command that the local mode must not run goes in `NOT_SCHEDULED`, in the tests
+   of the same file. A test fails if a command is not in exactly one of the three lists. A different test fails if
+   the tool refuses the command line of a script.
 
 A fault can stop the server while a command runs. A command that loses its connection exits with status 0, because
 that is not a bug. Only the setup, the ping, and the check after the faults must complete. A command exits with

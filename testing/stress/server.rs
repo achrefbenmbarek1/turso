@@ -1759,8 +1759,11 @@ mod session_tests {
     #[tokio::test]
     async fn a_server_that_is_not_durable_starts_without_a_database() {
         let dir = tempfile::tempdir().unwrap();
-        let server = server_with_table(dir.path(), TxMode::SQLite, None, false).await;
+        // The first server saves its setup, so the second server has a
+        // setup that it must not read.
+        let server = server_with_table(dir.path(), TxMode::SQLite, None, true).await;
         let db_file = server.db_file.clone();
+        assert!(super::setup_path(&db_file).exists());
         server.gate.write().await.close();
         drop(server);
 

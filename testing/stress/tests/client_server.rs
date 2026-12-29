@@ -2,13 +2,20 @@
 //! containers of Antithesis do.
 #![cfg(not(shuttle))]
 
-use std::io::Read;
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const TURSO_STRESS: &str = env!("CARGO_BIN_EXE_turso_stress");
+
+/// A test waits at most this time for a process that must start or stop.
+const PROCESS_LIMIT: Duration = Duration::from_secs(60);
+
+/// With this address, the system gives a free port to the server. No other
+/// process can take that port before the server has it.
+const FREE_PORT: &str = "127.0.0.1:0";
 
 /// A server process. The test stops the process when it drops this value.
 struct Server(Child);
@@ -26,8 +33,7 @@ fn the_test_commands_run_on_a_server_process_that_stops_and_starts_again() {
     let dir = tempfile::tempdir().unwrap();
     // The server makes the directory of the database.
     let db_file = dir.path().join("data").join("stress.db");
-    let address = free_address();
-    let mut server = start_server(&db_file, &address);
+    let (mut server, address) = start_server(&db_file, FREE_PORT);
 
     // A command that runs before the setup has nothing to do.
     let early = run(&address, &["query"]);
@@ -72,9 +78,10 @@ fn the_test_commands_run_on_a_server_process_that_stops_and_starts_again() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let status = server.0.wait().unwrap();
+    let status = wait_for_exit(&mut server.0);
     assert_eq!(status.code(), Some(1), "the server stops on request");
-    server = start_server(&db_file, &address);
+    // The command looks for the new server at the address of the first one.
+    (server, _) = start_server(&db_file, &address);
     let crash = crash.wait_with_output().unwrap();
     assert!(crash.status.success(), "{}", stdout(&crash));
     assert!(stdout(&crash).contains(": done"), "{}", stdout(&crash));
@@ -109,15 +116,14 @@ fn the_test_commands_run_on_a_server_process_that_stops_and_starts_again() {
 fn a_server_process_makes_a_memory_database_again_after_a_stop() {
     let dir = tempfile::tempdir().unwrap();
     let db_file = dir.path().join("stress.db");
-    let address = free_address();
-    let server = start_server(&db_file, &address);
+    let (server, address) = start_server(&db_file, FREE_PORT);
     run(&address, &["setup", "--vfs", "memory_yield"]);
     let output = run(&address, &["interactive-transaction"]);
     assert!(output.contains(": done"), "{output}");
 
     // The database was in the memory of the process that stops here.
     drop(server);
-    let server = start_server(&db_file, &address);
+    let (server, address) = start_server(&db_file, FREE_PORT);
 
     // The new process has the tables again. Thus the commands continue to
     // work, and the check after the faults has a database.
@@ -130,7 +136,11 @@ fn a_server_process_makes_a_memory_database_again_after_a_stop() {
 
 #[test]
 fn only_the_commands_that_need_the_server_fail_without_it() {
-    let address = free_address();
+    // This socket does not listen. No other process can listen on its port
+    // while the test has the socket.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(FREE_PORT.parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap().to_string();
     let timeout = ["--connect-timeout", "1"];
 
     // A fault can stop the server while the parallel commands run, and that
@@ -140,11 +150,45 @@ fn only_the_commands_that_need_the_server_fail_without_it() {
     assert!(stdout(&query).contains("stopped"), "{}", stdout(&query));
 
     // The container waits for the server with a ping. A timeline without a
-    // setup tests nothing. After the faults stop, the server must answer.
-    for command in ["ping", "setup", "eventually-check"] {
+    // setup tests nothing. After the faults stop, the server must answer:
+    // the check reports a property, and that is a panic in a build without
+    // the Antithesis SDK. 101 is the status of a panic.
+    for (command, status) in [("ping", 1), ("setup", 1), ("eventually-check", 101)] {
         let output = client(&address, &timeout).arg(command).output().unwrap();
-        assert!(!output.status.success(), "{command}: {}", stdout(&output));
+        let code = output.status.code();
+        assert_eq!(code, Some(status), "{command}: {}", stdout(&output));
     }
+}
+
+/// A damaged database is an engine bug, and the server reports it with a
+/// panic. The server process must then stop: the state of the database is
+/// not known. The restart loop reads the status 101 as a panic that the
+/// process reported.
+#[test]
+fn a_server_process_that_finds_a_damaged_database_stops_with_the_status_of_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_file = dir.path().join("stress.db");
+    let (server, address) = start_server(&db_file, FREE_PORT);
+    run(&address, &["setup", "--tx-mode", "sqlite"]);
+    drop(server);
+    // These bytes are not a database.
+    let size = std::fs::metadata(&db_file).unwrap().len();
+    std::fs::write(&db_file, vec![0xAB; size as usize]).unwrap();
+
+    let mut command = server_command(&db_file, FREE_PORT);
+    command.stderr(Stdio::piped());
+    let (mut server, address) = start(command);
+    // The command sees only that its connection ends, and that is not a
+    // failure of the command.
+    let output = run(&address, &["integrity-check"]);
+    assert!(output.contains("stopped"), "{output}");
+
+    let status = wait_for_exit(&mut server.0);
+    let mut stderr = String::new();
+    let mut pipe = server.0.stderr.take().unwrap();
+    pipe.read_to_string(&mut stderr).unwrap();
+    assert_eq!(status.code(), Some(101), "{stderr}");
+    assert!(stderr.contains("engine bug"), "{stderr}");
 }
 
 /// The restart loop of the server container. Each start of a server that
@@ -183,63 +227,42 @@ fn the_restart_loop_waits_longer_after_each_short_run_of_the_server() {
 #[test]
 fn the_restart_loop_gives_the_exit_status_to_the_next_server_process() {
     let dir = tempfile::tempdir().unwrap();
-    let statuses = dir.path().join("statuses");
-    // This command is a server that records the status that it gets. A
-    // shell gives the status 139 to a process that SIGSEGV stopped.
-    let server = format!(
-        "echo \"${{TURSO_STRESS_EARLIER_STATUS:-none}}\" >> '{}'; exit 139",
-        statuses.display()
-    );
-    let mut restart_loop = Command::new("bash")
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/docker-server.sh"))
-        .args(["bash", "-c", &server])
-        .env_remove("TURSO_STRESS_EARLIER_STATUS")
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    // The second start comes after a pause of 0.4 s.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let recorded = loop {
-        let recorded = std::fs::read_to_string(&statuses).unwrap_or_default();
-        if recorded.lines().count() >= 2 || Instant::now() >= deadline {
-            break recorded;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    restart_loop.kill().unwrap();
-    restart_loop.wait().unwrap();
+    // This command is a server process that records the status that it
+    // gets. A shell gives the status 139 to a process that SIGSEGV stopped.
+    let server = "echo \"${TURSO_STRESS_EARLIER_STATUS:-none}\" >> statuses; exit 139";
 
-    let recorded: Vec<&str> = recorded.lines().take(2).collect();
-    assert_eq!(recorded, ["none", "139"]);
+    run_restart_loop(dir.path(), "", &["bash", "-c", server], 2);
+
+    let statuses = std::fs::read_to_string(dir.path().join("statuses")).unwrap();
+    let statuses: Vec<&str> = statuses.lines().collect();
+    assert_eq!(statuses, ["none", "139"]);
 }
 
 #[test]
 fn a_server_process_reports_the_process_before_it_that_a_signal_stopped() {
     let dir = tempfile::tempdir().unwrap();
+    let report = "stopped the server process before this one";
     // 139 is the status after SIGSEGV. 137 is the status after SIGKILL,
     // which a fault of Antithesis or the system sends.
-    for (status, reports) in [("139", true), ("137", false)] {
-        let address = free_address();
-        let child = Command::new(TURSO_STRESS)
-            .args(["server", "--listen", &address, "--db-file"])
-            .arg(dir.path().join(format!("{status}.db")))
+    for (status, reports) in [
+        ("139", vec![format!("signal 11 {report}")]),
+        ("137", vec![]),
+    ] {
+        let mut command = server_command(&dir.path().join(format!("{status}.db")), FREE_PORT);
+        command
             .env("TURSO_STRESS_EARLIER_STATUS", status)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut server = Server(child);
+            .stderr(Stdio::piped());
         // The server reports before it listens.
-        run(&address, &["ping"]);
+        let (mut server, _) = start(command);
         let mut pipe = server.0.stderr.take().unwrap();
         drop(server);
         let mut stderr = String::new();
         pipe.read_to_string(&mut stderr).unwrap();
-        assert_eq!(
-            stderr.contains("signal 11 stopped the server process before this one"),
-            reports,
-            "status {status}: {stderr}"
-        );
+        let reported: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains(report))
+            .collect();
+        assert_eq!(reported, reports, "status {status}: {stderr}");
     }
 }
 
@@ -275,14 +298,53 @@ fn run_restart_loop(dir: &Path, functions: &str, server: &[&str], pauses: usize)
     stderr.lines().map(str::to_string).collect()
 }
 
-fn start_server(db_file: &Path, address: &str) -> Server {
-    let child = Command::new(TURSO_STRESS)
-        .args(["server", "--listen", address, "--db-file"])
-        .arg(db_file)
-        .stdout(Stdio::null())
-        .spawn()
+fn start_server(db_file: &Path, listen: &str) -> (Server, String) {
+    start(server_command(db_file, listen))
+}
+
+fn server_command(db_file: &Path, listen: &str) -> Command {
+    let mut command = Command::new(TURSO_STRESS);
+    command
+        .args(["server", "--listen", listen, "--db-file"])
+        .arg(db_file);
+    command
+}
+
+/// Start a server process, and give the address that it listens on.
+fn start(mut command: Command) -> (Server, String) {
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let server = Server(child);
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut lines = BufReader::new(stdout).lines();
+        // The test is gone if it failed in the meantime.
+        let _ = sender.send(lines.next());
+        // The server must not wait for a reader of its output.
+        lines.for_each(drop);
+    });
+    let line = receiver
+        .recv_timeout(PROCESS_LIMIT)
+        .expect("the server starts in the time limit")
+        .expect("the server writes its address before it stops")
         .unwrap();
-    Server(child)
+    let address = line
+        .strip_prefix("the stress server listens on ")
+        .unwrap_or_else(|| panic!("the first line of the server is `{line}`"));
+    (server, address.to_string())
+}
+
+/// Wait until a process stops. A process that continues fails the test,
+/// and the test run does not wait for it.
+fn wait_for_exit(process: &mut Child) -> ExitStatus {
+    let deadline = Instant::now() + PROCESS_LIMIT;
+    loop {
+        if let Some(status) = process.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "the process does not stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Run a test command to its end, and make sure that it does not fail.
@@ -300,12 +362,6 @@ fn client(address: &str, args: &[&str]) -> Command {
     // environment of the test can have a filter that hides them.
     command.env("RUST_LOG", "info");
     command
-}
-
-/// Give an address on which no process listens.
-fn free_address() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().to_string()
 }
 
 fn stdout(output: &Output) -> String {

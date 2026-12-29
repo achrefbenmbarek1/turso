@@ -258,11 +258,12 @@ async fn run_in_session(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    use clap::Subcommand;
+    use clap::{Parser, Subcommand};
 
     use super::{Command, PARALLEL_COMMANDS, SERIAL_COMMANDS};
+    use crate::opts::{Mode, Opts};
 
     /// The commands that the scheduler does not select, and the scripts that
     /// run them. The second part of a pair is the start of the path of the
@@ -363,16 +364,51 @@ mod tests {
         }
     }
 
-    /// True if a line of the script runs the test command `name`. Options of
-    /// the client can come before the name of the command.
+    /// No test runs the scripts of the containers. Without this test, a
+    /// script with an option that the tool refuses fails only on Antithesis.
+    #[test]
+    fn the_tool_accepts_the_command_line_of_each_script() {
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let template = crate_dir.join("../antithesis/stress");
+        let mut scripts: Vec<PathBuf> = std::fs::read_dir(template)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        scripts
+            .extend(["docker-entrypoint.sh", "docker-server.sh"].map(|name| crate_dir.join(name)));
+        for path in scripts {
+            let script = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                command_lines(&script).len(),
+                1,
+                "{} must run the tool one time",
+                path.display()
+            );
+        }
+    }
+
+    /// True if the script runs the test command `name`.
     fn runs_command(script: &str, name: &str) -> bool {
-        script.lines().any(|line| {
-            line.split_once("turso_stress client ")
-                .is_some_and(|(_, arguments)| {
-                    arguments
-                        .split_whitespace()
-                        .any(|argument| argument.trim_end_matches(';') == name)
-                })
-        })
+        command_lines(script).iter().any(
+            |opts| matches!(&opts.mode, Some(Mode::Client(client)) if client.command.name() == name),
+        )
+    }
+
+    /// Give the options of each line of the script that runs the tool.
+    fn command_lines(script: &str) -> Vec<Opts> {
+        script
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .filter_map(|line| line.split_once("/bin/turso_stress "))
+            .map(|(_, arguments)| {
+                // A shell command can come after the command of the tool.
+                let arguments = arguments.split(';').next().unwrap_or_default();
+                let arguments = ["turso_stress"]
+                    .into_iter()
+                    .chain(arguments.split_whitespace());
+                Opts::try_parse_from(arguments)
+                    .unwrap_or_else(|error| panic!("the tool refuses a command line: {error}"))
+            })
+            .collect()
     }
 }
