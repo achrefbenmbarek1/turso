@@ -56,7 +56,7 @@ pub(crate) struct ClientOpts {
     pub(crate) seed: Option<u64>,
 
     /// The time in seconds that the command tries to connect to the server
-    #[clap(long, default_value_t = 30)]
+    #[clap(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(..=86_400))]
     pub(crate) connect_timeout: u64,
 
     #[command(subcommand)]
@@ -86,7 +86,11 @@ pub(crate) struct WorkloadOpts {
     pub(crate) vfs: Option<String>,
 
     /// Number of tables to use
-    #[clap(long, help = "Select number of tables to create")]
+    #[clap(
+        long,
+        help = "Select number of tables to create",
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
     pub(crate) tables: Option<usize>,
 
     /// Busy timeout in milliseconds
@@ -213,6 +217,35 @@ mod tests {
             assert_eq!(opts.workload.vfs.as_deref(), Some("syscall"));
             assert!(opts.skip_integrity_check);
         }
+    }
+
+    #[test]
+    fn the_tool_refuses_option_values_that_it_cannot_use() {
+        let parses = |args: &[&str]| Opts::try_parse_from(args).is_ok();
+        // A workload needs a table.
+        assert!(parses(&["turso_stress", "--tables", "1"]));
+        assert!(!parses(&["turso_stress", "--tables", "0"]));
+        assert!(!parses(&[
+            "turso_stress",
+            "client",
+            "setup",
+            "--tables",
+            "0"
+        ]));
+        // The client adds the time to the time of its start.
+        let timeout = |seconds| {
+            parses(&[
+                "turso_stress",
+                "client",
+                "--connect-timeout",
+                seconds,
+                "ping",
+            ])
+        };
+        assert!(timeout("0"));
+        assert!(timeout("86400"));
+        assert!(!timeout("86401"));
+        assert!(!timeout("18446744073709551615"));
     }
 
     #[test]
