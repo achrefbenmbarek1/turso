@@ -49,6 +49,9 @@ const SETUP_BUSY_TRIES: usize = 10;
 /// statement to the SQL log.
 const MAX_LOGGED_ROW_CHARS: usize = 200;
 
+/// The start of the text of `LimboError::CheckpointFailed` for an IO error.
+const CHECKPOINT_IO_ERROR: &str = "Checkpoint failed: I/O error (";
+
 /// The server keeps at most this number of connections of sessions that
 /// ended. Each connection has its own page cache, so the limit also limits
 /// the memory of the server.
@@ -811,6 +814,13 @@ fn sql_error(error: &turso::Error) -> SqlError {
     let kind = match error {
         turso::Error::Busy(_) | turso::Error::BusySnapshot(_) => ErrorKind::Busy,
         turso::Error::DatabaseFull(_) | turso::Error::IoError(..) => ErrorKind::Storage,
+        // The engine gives a different error for an IO error that arrives
+        // while the pager makes a checkpoint, and the SDK gives that error
+        // as its text. A backend that completes its IO later, as io_uring
+        // does, reports each IO error of a checkpoint in this way.
+        turso::Error::Error(message) if message.starts_with(CHECKPOINT_IO_ERROR) => {
+            ErrorKind::Storage
+        }
         _ => ErrorKind::Other,
     };
     SqlError {
@@ -941,7 +951,8 @@ fn setup_path(db_file: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::is_engine_bug;
+    use super::{is_engine_bug, sql_error};
+    use crate::protocol::ErrorKind;
 
     #[test]
     fn internal_and_corruption_errors_are_engine_bugs() {
@@ -970,6 +981,29 @@ mod tests {
         assert!(!is_engine_bug(&turso::Error::Error(
             "Transaction error: cannot start a transaction within a transaction".into()
         )));
+    }
+
+    #[test]
+    fn an_io_error_in_a_checkpoint_is_a_storage_error() {
+        let io_error = turso_core::CompletionError::IOError(std::io::ErrorKind::Other, "pwrite");
+        let in_checkpoint = turso_core::LimboError::CheckpointFailed(io_error.to_string());
+        // The SDK gives this error of the engine as its text.
+        let error = turso::Error::Error(in_checkpoint.to_string());
+
+        assert_eq!(sql_error(&error).kind, ErrorKind::Storage, "{error}");
+    }
+
+    #[test]
+    fn a_checkpoint_that_fails_without_an_io_error_is_not_a_storage_error() {
+        let mismatch = turso_core::CompletionError::WalFramePageMismatch {
+            frame_id: 1,
+            expected: 2,
+            actual: 3,
+        };
+        let in_checkpoint = turso_core::LimboError::CheckpointFailed(mismatch.to_string());
+        let error = turso::Error::Error(in_checkpoint.to_string());
+
+        assert_eq!(sql_error(&error).kind, ErrorKind::Other, "{error}");
     }
 }
 
