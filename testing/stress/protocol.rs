@@ -148,8 +148,10 @@ pub(crate) enum Request {
     SqliteIntegrityCheck,
     /// Stop the server process immediately, without a close of the database.
     /// A server that stops gives no answer. A server that keeps its files in
-    /// memory does not stop, because a stop erases its database.
-    Crash,
+    /// memory does not stop, because a stop erases its database. A server
+    /// process that started less than `min_uptime_secs` seconds ago does not
+    /// stop.
+    Crash { min_uptime_secs: u64 },
 }
 
 /// A property of the database that the server examines when a statement

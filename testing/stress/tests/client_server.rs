@@ -54,6 +54,16 @@ fn the_test_commands_run_on_a_server_process_that_stops_and_starts_again() {
         assert!(output.contains(": done"), "{command}: {output}");
     }
 
+    // The command does not stop a server process that is too young. Each
+    // new server process writes the catalog of its assertions to the output
+    // of Antithesis, so the script of the command sets a minimum age.
+    let output = run(&address, &["crash-server", "--min-uptime", "3600"]);
+    assert!(output.contains(": done"), "{output}");
+    assert!(
+        server.0.try_wait().unwrap().is_none(),
+        "the server continues"
+    );
+
     // The command stops the server, then it waits for a new server and makes
     // sure that the database has no damage.
     let crash = client(&address, &["crash-server"])

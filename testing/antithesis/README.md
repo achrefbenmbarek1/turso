@@ -49,7 +49,7 @@ connections too.
 | --- | --- |
 | `first_*.sh` | Creates the database. Antithesis runs exactly one `first_` command in a timeline, so each file is one variant of the test: a journal mode, an IO backend, or the FTS workload. |
 | `parallel_driver_*.sh` | Runs a random number of statements or transactions. Each command has a different bias: single statements, mixed transactions, transactions that only read, writes to a small set of rows, large values, nested savepoints, checkpoints, and the integrity check of Turso. |
-| `parallel_driver_crash_server.sh` | In one run of 20, stops the server process without a close of the database. A loop in the container starts the server again. Then the command runs the integrity check of Turso. |
+| `parallel_driver_crash_server.sh` | In one run of 20, asks the server process to stop without a close of the database. The server stops only if it started at least 2 minutes ago. A loop in the container starts the server again. Then the command runs the integrity check of Turso. |
 | `serial_driver_reopen.sh` | Closes the database and removes it from the registry of Turso. The next statement opens the file again and recovers it. |
 | `serial_driver_sqlite_integrity_check.sh` | Closes the database, copies its files to the temporary directory of the server, and runs the integrity check of SQLite on the copy. SQLite cannot read the MVCC mode. Thus Turso first changes a copy in MVCC mode to WAL mode. The database of the test keeps its files and its journal mode. |
 | `eventually_check.sh` | Runs after the faults stop. Makes sure that a write commits, then runs the integrity checks of Turso and SQLite. |
@@ -79,6 +79,8 @@ Each test command is a new process. Thus a command that reports an assertion on 
 A server process that opens the database writes the catalog too, and the first result of each assertion that it gets
 to. Together, that is about 0.5 MB for each server process. The template limits this output in these ways:
 
+- `parallel_driver_crash_server.sh` stops only a server process that started at least 2 minutes ago. The random numbers
+  of the fuzzer select the runs that ask for a stop, so the probability of the script is not a limit.
 - The first server process writes the catalog at its start. Antithesis takes its first snapshot after the server
   starts, and each timeline continues from that snapshot. Thus this catalog is in the output one time, and not one
   time for each timeline.

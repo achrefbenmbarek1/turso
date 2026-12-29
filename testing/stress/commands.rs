@@ -90,6 +90,10 @@ pub(crate) enum Command {
         /// In the other runs, it only does the integrity check
         #[clap(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         one_in: u32,
+        /// The command stops only a server process that started at least
+        /// this number of seconds ago
+        #[clap(long, default_value_t = 0)]
+        min_uptime: u64,
     },
     /// Make sure that the database works and has no damage. Run this command
     /// after the faults and the other commands stop
@@ -271,9 +275,9 @@ pub(crate) async fn run(
             }
             Ok(())
         }
-        Command::CrashServer { one_in } => {
+        Command::CrashServer { one_in, min_uptime } => {
             if rng.random_ratio(1, *one_in) {
-                session.crash_server().await?;
+                session.crash_server(*min_uptime).await?;
             }
             Ok(())
         }

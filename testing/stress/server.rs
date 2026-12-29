@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use turso::{Builder, Connection, Database};
 use turso_core::clear_database_registry;
@@ -63,6 +63,9 @@ pub(crate) struct Server {
     /// True if the server keeps the setup in a file, so that a new server
     /// process continues with the database of the process before it.
     durable: bool,
+    /// The time when this server started. A request can stop only a server
+    /// process that is old enough.
+    started: Instant,
     sql_logger: SqlLogger,
     /// A statement holds this lock for reading while it runs. An operation
     /// that closes the database holds it for writing. Thus no statement runs
@@ -159,6 +162,7 @@ impl Server {
             sql_logger: SqlLogger::new(&format!("{db_file}.sql"), setup.is_some())?,
             db_file,
             durable,
+            started: Instant::now(),
             gate: AsyncRwLock::new(Store {
                 // The files of a memory backend went away with the earlier
                 // process. This process has an empty database, and it makes
@@ -238,18 +242,28 @@ impl Server {
             }
             Request::Reopen => self.reopen(session).await,
             Request::SqliteIntegrityCheck => self.sqlite_integrity_check(session).await,
-            Request::Crash => self.crash().await,
+            Request::Crash { min_uptime_secs } => {
+                self.crash(Duration::from_secs(min_uptime_secs)).await
+            }
         }
     }
 
     /// Stop the process without a close of the database, as a kill does.
-    async fn crash(&self) -> Response {
+    async fn crash(&self, min_uptime: Duration) -> Response {
         if !self.durable {
             return Response::Refused("only a server process can stop itself".to_string());
         }
         if self.gate.read().await.memory_io.is_some() {
             // A stop erases files that are in memory, so the new process
             // has no database to recover. Thus the server continues.
+            return Response::Done;
+        }
+        if self.started.elapsed() < min_uptime {
+            // The next server process writes the catalog of its assertions
+            // and their first results to the output of Antithesis again,
+            // and Antithesis limits that output. The random numbers of the
+            // fuzzer select the commands that ask for a stop, so only this
+            // limit keeps the number of server processes small.
             return Response::Done;
         }
         eprintln!("the stress server stops because a test command asked for it");
@@ -1536,6 +1550,24 @@ mod session_tests {
             values(&server, session).await,
             vec![vec![Value::Integer(2)]]
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_does_not_stop_a_server_that_started_a_short_time_ago() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server_with_table(dir.path(), TxMode::SQLite, None, true).await;
+        let session = server.open_session("crash");
+
+        // This server started some milliseconds ago. A server that accepts
+        // the request stops its process, which is the process of this test.
+        let request = Request::Crash {
+            min_uptime_secs: 3600,
+        };
+        let response = server.handle(session, request).await;
+        assert!(matches!(response, Response::Done), "{response:?}");
+        run(&server, session, "INSERT INTO t (value) VALUES (1)")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

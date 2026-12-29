@@ -162,13 +162,16 @@ impl Session {
         }
     }
 
-    /// Ask a server process to stop without a close of the database.
-    pub(crate) async fn crash_server(&mut self) -> Result<(), Stop> {
-        match self.call(Request::Crash).await {
+    /// Ask a server process to stop without a close of the database. A
+    /// server process that started less than `min_uptime_secs` seconds ago
+    /// does not stop.
+    pub(crate) async fn crash_server(&mut self, min_uptime_secs: u64) -> Result<(), Stop> {
+        match self.call(Request::Crash { min_uptime_secs }).await {
             // The server stopped, and that ended the connection.
             Err(Stop::Disconnected(_)) => Ok(()),
             Err(stop) => Err(stop),
-            // A server that keeps its files in memory does not stop.
+            // A server that keeps its files in memory, or that started a
+            // short time ago, does not stop.
             Ok(Response::Done) => Ok(()),
             Ok(Response::Refused(cause)) => Err(Stop::Refused(cause)),
             Ok(response) => unexpected("Crash", &response),
