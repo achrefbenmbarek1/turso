@@ -217,20 +217,22 @@ impl Server {
         // Thus each connection that the server keeps is a connection to the
         // open database.
         let store = self.gate.read().await;
-        let closed = self.sessions.lock().unwrap().remove(&session);
-        let Some(closed) = closed else {
-            return;
-        };
+        let closed = self
+            .sessions
+            .lock()
+            .unwrap()
+            .remove(&session)
+            .expect("a session closes one time");
         let label = closed.label();
         let Some(conn) = closed.conn else {
             return;
         };
-        if !conn.conn.is_autocommit().unwrap_or(true) {
+        if !autocommit(&conn.conn) {
             let _ = self
                 .run(&label, &conn.conn, "ROLLBACK", Rows::Discard)
                 .await;
         }
-        if !conn.conn.is_autocommit().unwrap_or(false) {
+        if !autocommit(&conn.conn) {
             // The rollback failed. The connection goes away, and that rolls
             // back the transaction too.
             return;
@@ -558,7 +560,7 @@ impl Server {
             }
             return Response::Statement(StatementOutcome {
                 result: result.map_err(|error| sql_error(&error)),
-                autocommit: conn.is_autocommit().unwrap_or(true),
+                autocommit: autocommit(&conn),
             });
         }
     }
@@ -807,6 +809,12 @@ impl Server {
             message: format!("the server cannot save the setup of the database: {error}"),
         })
     }
+}
+
+/// True if the connection has no open transaction.
+fn autocommit(conn: &Connection) -> bool {
+    conn.is_autocommit()
+        .expect("the server holds only open connections")
 }
 
 /// Give the name in the SQL log of a session that uses the connection with
