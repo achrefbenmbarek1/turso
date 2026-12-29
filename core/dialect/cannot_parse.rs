@@ -151,6 +151,8 @@ impl Dialect for DialectThatCannotParse {
         Ok(crate::dialect::StoredRewrite::ByEngine)
     }
 
+    fn schema_committed(&self, _schema: &Schema) {}
+
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
     }
