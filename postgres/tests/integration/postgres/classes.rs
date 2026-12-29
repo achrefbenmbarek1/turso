@@ -96,7 +96,7 @@ fn cancelled_catalog_initialization_can_be_reopened_at_every_io_boundary() {
         let file = io
             .open_file(path, turso_core::OpenFlags::default(), true)
             .unwrap();
-        let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
             .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
                 file,
             )))
@@ -184,7 +184,7 @@ fn open_like_server_with_io(path: &str, io: Arc<dyn turso_core::IO>) -> Arc<turs
     let file = io
         .open_file(path, turso_core::OpenFlags::default(), true)
         .unwrap();
-    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
         .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
             file,
         )))
@@ -564,7 +564,7 @@ fn open_without_catalog(path: &str) -> Arc<turso_core::Database> {
     turso_core::Database::open(
         io,
         path,
-        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
             .storage(db_file)
             .flags(turso_core::OpenFlags::default())
             .db_opts(turso_core::DatabaseOpts::new().with_mvcc(true)),

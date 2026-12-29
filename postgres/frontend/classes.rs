@@ -1056,7 +1056,7 @@ pub(crate) fn row_security_policies<'a>(
 
 /// The catalog of a PostgreSQL database: the engine's `sqlite_schema` rows,
 /// and a class row for each relation of the main database.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct PostgresCatalog;
 
 // FIXME(pg-stored-text): `build_schema` goes to the catalog of SQLite, because tursopg

@@ -2102,7 +2102,7 @@ fn refuse_stored_expressions_with_label(
     };
     turso_core::walk_schema_expressions(
         schema,
-        &crate::catalog::PostgresDialect,
+        &crate::catalog::PostgresDialect::default(),
         &mut |_, owner, expr| visit(&owner, expr),
     )?;
     // The engine's schema does not have the DEFAULT and the CHECK constraints of domains.
@@ -2657,11 +2657,12 @@ mod tests {
             let file = io
                 .open_file(path, turso_core::OpenFlags::default(), true)
                 .unwrap();
-            let options = turso_core::OpenOptions::new(Arc::new(crate::catalog::PostgresDialect))
-                .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
-                    file,
-                )))
-                .db_opts(turso_core::DatabaseOpts::new().with_mvcc(mvcc));
+            let options =
+                turso_core::OpenOptions::new(Arc::new(crate::catalog::PostgresDialect::default()))
+                    .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
+                        file,
+                    )))
+                    .db_opts(turso_core::DatabaseOpts::new().with_mvcc(mvcc));
             let mut state = crate::OpenDatabaseState::default();
             let db = loop {
                 match crate::open_database_async(
