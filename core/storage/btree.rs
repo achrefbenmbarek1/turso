@@ -12625,6 +12625,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                enforces_constraint: false,
                 bound: None,
             };
             let num_columns = index_def.columns.len();
@@ -12801,6 +12802,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                enforces_constraint: false,
                 bound: None,
             };
             let mut cursor =
@@ -13210,6 +13212,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                enforces_constraint: false,
                 bound: None,
             };
             let mut cursor =
@@ -15176,6 +15179,7 @@ mod tests {
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            enforces_constraint: false,
             bound: None,
         };
         let mut cursor = BTreeCursor::new_index(pager.clone(), root_page, &index, 1).unwrap();
@@ -15384,6 +15388,7 @@ mod tests {
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            enforces_constraint: false,
             bound: None,
         };
         let mut cursor = BTreeCursor::new_index(pager.clone(), root_page, &index, 2).unwrap();
@@ -16605,6 +16610,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                enforces_constraint: false,
                 bound: None,
             };
             let new_cursor = || {

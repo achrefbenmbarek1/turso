@@ -4732,6 +4732,7 @@ impl TryClone for Index {
             index_method: self.index_method.clone(),
             on_conflict: self.on_conflict,
             constraint_name: self.constraint_name.clone(),
+            enforces_constraint: self.enforces_constraint,
             bound: self.bound.clone(),
         })
     }
@@ -5623,10 +5624,7 @@ impl BTreeTable {
     /// PRIMARY KEY. An INTEGER PRIMARY KEY is the rowid and has no such index.
     pub(crate) fn is_primary_key_index(&self, index: &Index) -> bool {
         self.get_rowid_alias_column().is_none()
-            && index
-                .name
-                .as_str()
-                .starts_with(crate::util::PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+            && index.enforces_constraint
             && index.columns.len() == self.primary_key_columns.len()
             && index.columns.iter().zip(&self.primary_key_columns).all(
                 |(index_col, (pk_col, _))| {
@@ -8569,6 +8567,10 @@ pub struct Index {
     pub(crate) on_conflict: Option<ResolveType>,
     /// Explicit constraint name from `CONSTRAINT name UNIQUE/PRIMARY KEY`, if any.
     pub constraint_name: Option<String>,
+    /// Whether the index enforces a PRIMARY KEY or UNIQUE constraint of its
+    /// table. The engine makes such an index with the constraint, and
+    /// CREATE INDEX does not. DROP INDEX refuses it.
+    pub enforces_constraint: bool,
     /// The expressions of the index. None for an index that has no expression.
     pub(crate) bound: Bound<BoundIndexExpressions>,
 }
@@ -8767,6 +8769,7 @@ impl Index {
                         index_method: Some(descriptor),
                         on_conflict: None,
                         constraint_name: None,
+                        enforces_constraint: false,
                         bound: None,
                     })
                 } else {
@@ -8786,6 +8789,7 @@ impl Index {
                         index_method: None,
                         on_conflict: None,
                         constraint_name: None,
+                        enforces_constraint: false,
                         bound: None,
                     })
                 }
@@ -8910,6 +8914,7 @@ impl Index {
             index_method: None,
             on_conflict: conflict_clause,
             constraint_name,
+            enforces_constraint: true,
             bound: None,
         })
     }
@@ -8974,6 +8979,7 @@ impl Index {
             index_method: None,
             on_conflict: conflict_clause,
             constraint_name,
+            enforces_constraint: true,
             bound: None,
         })
     }

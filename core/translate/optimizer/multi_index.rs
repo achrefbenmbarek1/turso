@@ -1412,6 +1412,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                enforces_constraint: false,
                 bound: None,
             })]),
         );
@@ -1556,6 +1557,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                enforces_constraint: false,
                 bound: None,
             })]),
         );
@@ -1661,6 +1663,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                enforces_constraint: false,
                 bound: None,
             })]),
         );
@@ -1839,6 +1842,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                enforces_constraint: false,
                 bound: None,
             })]),
         );

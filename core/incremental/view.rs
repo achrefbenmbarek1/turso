@@ -126,6 +126,8 @@ pub(crate) fn create_dbsp_state_index(
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        // The index is the primary key of the state table.
+        enforces_constraint: true,
         bound: None,
     })
 }

@@ -814,6 +814,7 @@ fn finish_in_subquery_plan(
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        enforces_constraint: false,
         bound: None,
     });
 

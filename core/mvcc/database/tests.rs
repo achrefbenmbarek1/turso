@@ -2558,6 +2558,7 @@ fn test_checkpoint_index_writer_overwrites_existing_interior_key() {
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        enforces_constraint: false,
         bound: None,
     };
 
