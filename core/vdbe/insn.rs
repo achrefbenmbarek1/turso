@@ -340,6 +340,9 @@ pub struct DropColumnData {
     pub(crate) column_index: usize,
     /// The dialect's stored text without the column ([`crate::schema::BTreeTable::dialect_sql`]).
     pub(crate) dialect_sql: Option<Arc<str>>,
+    /// The version of the schema before the statement. A drop that a view refuses puts it
+    /// back, because the rollback of the statement also puts back the cookie on disk.
+    pub(crate) schema_version: u32,
 }
 
 /// Data for SetColumn instruction (boxed to keep Insn small).

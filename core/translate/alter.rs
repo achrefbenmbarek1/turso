@@ -957,6 +957,7 @@ pub(super) fn translate_alter_table(
                     table: btree.name.key(),
                     column_index: dropped_index,
                     dialect_sql: btree.dialect_sql.clone(),
+                    schema_version,
                 }),
             });
         }
