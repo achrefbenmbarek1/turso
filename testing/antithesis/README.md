@@ -65,6 +65,12 @@ A fault can stop the server while a command runs. A command that loses its conne
 that is not a bug. Only the setup, the ping, and the check after the faults must complete. A command exits with
 status 1 if the server finds that one of its checks failed.
 
+A command and the server do not wait for each other without a limit:
+
+- A command waits at most 5 minutes for the answer to one request. Then it stops as if it lost its connection.
+- The server ends a session that sends no request for 10 seconds, and rolls back its transaction. Thus a command
+  that is gone, and whose connection did not close, does not keep a lock.
+
 A loop in the `stress-server` container starts the server again when it stops. The new process continues with the
 database of the process before it. If the database was in memory, the new process makes the schema again in an empty
 database. The check after the faults fails if the server has no database, because such a timeline tests nothing.

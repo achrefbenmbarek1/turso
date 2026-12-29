@@ -40,10 +40,10 @@ const KEPT_CONNECTION: (u32, u32) = (3, 4);
 
 /// The number of times that the check after the faults tries each of its
 /// steps.
-const CHECK_TRIES: usize = 60;
+pub(crate) const CHECK_TRIES: usize = 60;
 
 /// The time between two tries of a step of the check after the faults.
-const CHECK_PAUSE: Duration = Duration::from_millis(500);
+pub(crate) const CHECK_PAUSE: Duration = Duration::from_millis(500);
 
 const INTEGRITY_CHECK: &str = "PRAGMA integrity_check";
 

@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::commands::{self, Command};
+use crate::commands::{self, Command, CHECK_PAUSE, CHECK_TRIES};
 use crate::logging::Tracer;
 use crate::opts::{ClientOpts, ServerOpts};
 use crate::protocol::{Hello, Request, Response};
@@ -27,10 +27,29 @@ const CONNECT_PAUSE: Duration = Duration::from_millis(200);
 /// the server stops during the check.
 const CHECK_RESTARTS: usize = 3;
 
+/// A client waits this time for the answer to a request. A server that a
+/// fault stops can go away without an end of its connections, and a server
+/// that hangs gives no answer. Each request of the test commands completes in
+/// much less time.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The server ends a session that sends no request for this time. The driver
+/// stops a test command at any moment, and a network fault can lose the end
+/// of its connection. Without this limit, the session of such a command
+/// keeps its transaction and its locks until the server stops. A test command
+/// sends its requests one immediately after the other.
+const SESSION_IDLE_LIMIT: Duration = Duration::from_secs(10);
+
+// The check after the faults tries a statement for this time or longer. In
+// that time, the server must end the session of a command that is gone.
+const _: () =
+    assert!(SESSION_IDLE_LIMIT.as_millis() < CHECK_PAUSE.as_millis() * CHECK_TRIES as u128);
+
 /// The client side of a TCP connection to the server.
 pub(crate) struct Client {
     lines: Lines<BufReader<OwnedReadHalf>>,
     write: OwnedWriteHalf,
+    request_timeout: Duration,
 }
 
 pub(crate) fn server_main(opts: ServerOpts) -> ExitCode {
@@ -126,7 +145,8 @@ async fn serve(opts: ServerOpts) -> std::io::Result<()> {
         tokio::spawn(async move {
             // The driver stops a test command at any moment, so a connection
             // that breaks is not a problem of the server.
-            if let Err(error) = serve_connection(&server, stream).await {
+            let served = serve_connection(&server, stream, SESSION_IDLE_LIMIT).await;
+            if let Err(error) = served {
                 eprintln!("the connection from {peer} failed: {error}");
             }
         });
@@ -156,16 +176,20 @@ fn first_start(marker: &std::path::Path) -> bool {
     true
 }
 
-async fn serve_connection(server: &Server, stream: TcpStream) -> std::io::Result<()> {
+async fn serve_connection(
+    server: &Server,
+    stream: TcpStream,
+    idle_limit: Duration,
+) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
-    let Some(hello) = lines.next_line().await? else {
+    let Some(hello) = next_line(&mut lines, idle_limit).await? else {
         return Ok(());
     };
     let hello: Hello = serde_json::from_str(&hello)?;
     let session = server.open_session(&hello.label);
-    let result = serve_requests(server, session, &mut lines, &mut write).await;
+    let result = serve_requests(server, session, &mut lines, &mut write, idle_limit).await;
     server.close_session(session).await;
     result
 }
@@ -175,8 +199,9 @@ async fn serve_requests(
     session: SessionId,
     lines: &mut Lines<BufReader<OwnedReadHalf>>,
     write: &mut OwnedWriteHalf,
+    idle_limit: Duration,
 ) -> std::io::Result<()> {
-    while let Some(line) = lines.next_line().await? {
+    while let Some(line) = next_line(lines, idle_limit).await? {
         let request: Request = serde_json::from_str(&line)?;
         let response = server.handle(session, request).await;
         let mut line = serde_json::to_string(&response)?;
@@ -297,13 +322,18 @@ impl Client {
     /// to start again, so this function tries until `deadline`.
     async fn connect(address: &str, label: &str, deadline: Instant) -> Result<Self, String> {
         let stream = loop {
-            match TcpStream::connect(address).await {
-                Ok(stream) => break stream,
-                Err(error) if Instant::now() >= deadline => {
-                    return Err(format!("cannot connect to {address}: {error}"));
-                }
-                Err(_) => tokio::time::sleep(CONNECT_PAUSE).await,
+            // A network fault can lose the request for a connection, and the
+            // system then tries for some minutes.
+            let connected = tokio::time::timeout_at(deadline.into(), TcpStream::connect(address));
+            let error = match connected.await {
+                Ok(Ok(stream)) => break stream,
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "the server gave no answer".to_string(),
+            };
+            if Instant::now() >= deadline {
+                return Err(format!("cannot connect to {address}: {error}"));
             }
+            tokio::time::sleep(CONNECT_PAUSE).await;
         };
         stream
             .set_nodelay(true)
@@ -312,6 +342,7 @@ impl Client {
         let mut client = Self {
             lines: BufReader::new(read).lines(),
             write,
+            request_timeout: REQUEST_TIMEOUT,
         };
         let hello = Hello {
             label: label.to_string(),
@@ -320,11 +351,11 @@ impl Client {
         Ok(client)
     }
 
+    /// Send a request and give the answer of the server. After an error,
+    /// the connection is not in a state that a caller can use again.
     pub(crate) async fn call(&mut self, request: &Request) -> Result<Response, String> {
         self.send(request).await?;
-        let line = self
-            .lines
-            .next_line()
+        let line = next_line(&mut self.lines, self.request_timeout)
             .await
             .map_err(|error| error.to_string())?
             .ok_or("the server closed the connection")?;
@@ -341,6 +372,22 @@ impl Client {
     }
 }
 
+/// Give the next line of a connection, or `None` at the end of the
+/// connection. A connection that sends no line for the time `limit` gives an
+/// error.
+async fn next_line(
+    lines: &mut Lines<BufReader<OwnedReadHalf>>,
+    limit: Duration,
+) -> std::io::Result<Option<String>> {
+    match tokio::time::timeout(limit, lines.next_line()).await {
+        Ok(line) => line,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("no message in {limit:?}"),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -351,9 +398,10 @@ mod tests {
 
     use super::{
         check_after_faults, fault_signal, first_start, serve_connection, Client, CHECK_RESTARTS,
+        SESSION_IDLE_LIMIT,
     };
     use crate::commands::{self, Command};
-    use crate::protocol::{Check, Response, TxMode, Value};
+    use crate::protocol::{Check, Request, Response, TxMode, Value};
     use crate::rng::CommandRng;
     use crate::server::Server;
     use crate::session::{Session, Stop};
@@ -361,7 +409,7 @@ mod tests {
     #[tokio::test]
     async fn commands_run_over_tcp() {
         let dir = tempfile::tempdir().unwrap();
-        let address = start_server(&dir.path().join("test.db")).await;
+        let address = start_server(&dir.path().join("test.db"), SESSION_IDLE_LIMIT).await;
         let mut rng = CommandRng::new(7);
 
         let mut session = connect(&address, "setup").await;
@@ -394,7 +442,7 @@ mod tests {
     #[tokio::test]
     async fn a_connection_that_closes_rolls_back_its_transaction() {
         let dir = tempfile::tempdir().unwrap();
-        let address = start_server(&dir.path().join("test.db")).await;
+        let address = start_server(&dir.path().join("test.db"), SESSION_IDLE_LIMIT).await;
         let mut rng = CommandRng::new(7);
         let mut session = connect(&address, "setup").await;
         commands::run(&setup_command(&[]), &mut session, &mut rng, "setup")
@@ -430,7 +478,7 @@ mod tests {
     #[tokio::test]
     async fn a_check_that_fails_is_a_failure_of_the_command() {
         let dir = tempfile::tempdir().unwrap();
-        let address = start_server(&dir.path().join("test.db")).await;
+        let address = start_server(&dir.path().join("test.db"), SESSION_IDLE_LIMIT).await;
         let mut rng = CommandRng::new(7);
         let mut session = connect(&address, "setup").await;
         commands::run(&setup_command(&[]), &mut session, &mut rng, "setup")
@@ -465,9 +513,97 @@ mod tests {
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut client = Client::connect(&address, "client", deadline).await.unwrap();
-        let answer: Result<Response, String> =
-            client.call(&crate::protocol::Request::Describe).await;
+        let answer: Result<Response, String> = client.call(&Request::Describe).await;
         assert!(answer.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_client_waits_a_limited_time_for_an_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            // A server that hangs keeps the connection and gives no answer.
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(stream);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut client = Client::connect(&address, "client", deadline).await.unwrap();
+        client.request_timeout = Duration::from_millis(100);
+
+        let answer = client.call(&Request::Describe).await;
+
+        assert_eq!(answer.unwrap_err(), "no message in 100ms");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connect_that_gets_no_answer_stops_at_its_deadline() {
+        // Linux gives no answer to a request for a connection while the
+        // queue of the listener is full. This listener accepts no
+        // connection, so its queue stays full.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let mut queued = Vec::new();
+        loop {
+            let connect = tokio::net::TcpStream::connect(&address);
+            match tokio::time::timeout(Duration::from_millis(500), connect).await {
+                Ok(stream) => queued.push(stream.unwrap()),
+                Err(_) => break,
+            }
+            assert!(queued.len() < 64, "the queue of the listener does not fill");
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+
+        let connect = Client::connect(&address, "client", deadline);
+        let connected = tokio::time::timeout(Duration::from_secs(10), connect)
+            .await
+            .expect("the connect stops at its deadline");
+
+        assert!(connected.is_err());
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn the_server_ends_a_session_that_sends_no_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let idle_limit = Duration::from_secs(1);
+        let address = start_server(&dir.path().join("test.db"), idle_limit).await;
+        let mut rng = CommandRng::new(7);
+        let mut session = connect(&address, "setup").await;
+        commands::run(&setup_command(&[]), &mut session, &mut rng, "setup")
+            .await
+            .unwrap();
+        drop(session);
+
+        // The driver stopped this command, and the end of its connection
+        // did not come to the server.
+        let mut writer = connect(&address, "writer").await;
+        writer.execute("BEGIN").await.unwrap().unwrap();
+        writer
+            .execute("INSERT INTO stress_liveness (value) VALUES (7)")
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The transaction of the writer has the write lock. This insert
+        // waits until the server ends the session of the writer.
+        let mut other = connect(&address, "other").await;
+        other
+            .execute("INSERT INTO stress_liveness (value) VALUES (8)")
+            .await
+            .unwrap()
+            .unwrap();
+        let rows = other
+            .query("SELECT value FROM stress_liveness")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows, vec![vec![Value::Integer(8)]]);
+        let stop = writer.execute("COMMIT").await.unwrap_err();
+        assert!(matches!(stop, Stop::Disconnected(_)), "{stop:?}");
     }
 
     #[tokio::test]
@@ -527,7 +663,7 @@ mod tests {
     }
 
     /// Start a server on a free port, and give its address.
-    async fn start_server(db_file: &std::path::Path) -> String {
+    async fn start_server(db_file: &std::path::Path, idle_limit: Duration) -> String {
         let server = Server::new(db_file.to_str().unwrap().to_string(), true).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -535,7 +671,7 @@ mod tests {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let server = server.clone();
-                tokio::spawn(async move { serve_connection(&server, stream).await });
+                tokio::spawn(async move { serve_connection(&server, stream, idle_limit).await });
             }
         });
         address
