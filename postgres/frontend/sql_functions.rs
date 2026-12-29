@@ -426,10 +426,10 @@ pub(crate) fn drop_statement(
         .map(|function| Address::whole(i64::from(PgProc::OID), function.oid))
         .collect();
     let dependents = state.depends.dependents(&targets);
-    if let Some((object, referenced)) = dependents.normal.first() {
+    if stmt.cascade {
         // PostgreSQL drops the dependent object too, or the default of a
         // column, which tursopg cannot do.
-        if stmt.cascade {
+        if let Some((object, referenced)) = dependents.normal.first() {
             return Err(not_supported(format!(
                 "DROP FUNCTION ... CASCADE when an object depends on the function \
                  ({} depends on {})",
@@ -437,16 +437,8 @@ pub(crate) fn drop_statement(
                 depends::object_description(conn, state, *referenced)?
             )));
         }
-        let lines = depends::dependent_lines(conn, state, &dependents)?;
-        return Err(match targets.as_slice() {
-            [function] => LimboError::dependent_objects(
-                depends::object_description(conn, state, *function)?,
-                lines,
-            ),
-            _ => crate::error::several_dropped_objects_have_dependents(
-                LimboError::dependent_objects(String::new(), lines),
-            ),
-        });
+    } else {
+        depends::refuse_drop_with_dependents(conn, state, &targets, &dependents)?;
     }
     let mut functions = Vec::with_capacity(dropped.len());
     for function in &dropped {
