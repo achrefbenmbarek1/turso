@@ -318,6 +318,12 @@ impl Dialect for PostgresDialect {
         Ok(StoredRewrite::Text(encode_pg_schema_sql(&rewritten)))
     }
 
+    fn schema_committed(&self, schema: &Schema) {
+        if let Some(state) = crate::schema_state::schema_state(schema) {
+            state.types.uncommitted_enum_rows().mark_committed();
+        }
+    }
+
     fn format_index_sql(
         &self,
         index: &turso_core::dialect::CreateIndex<'_>,
