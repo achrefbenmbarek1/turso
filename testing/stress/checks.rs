@@ -129,10 +129,6 @@ mod tests {
     use super::{examine, sqlite_integrity};
     use crate::protocol::{Check, TxMode, Value};
 
-    fn integers(values: &[i64]) -> Vec<Vec<Value>> {
-        vec![values.iter().copied().map(Value::Integer).collect()]
-    }
-
     #[test]
     fn the_integrity_check_accepts_only_one_row_that_says_ok() {
         let check = Check::Integrity {
@@ -192,5 +188,9 @@ mod tests {
         assert!(sqlite_integrity(&[]).is_err());
         let cause = sqlite_integrity(&["row 1 missing from index".to_string()]).unwrap_err();
         assert!(cause.contains("missing from index"), "{cause}");
+    }
+
+    fn integers(values: &[i64]) -> Vec<Vec<Value>> {
+        vec![values.iter().copied().map(Value::Integer).collect()]
     }
 }

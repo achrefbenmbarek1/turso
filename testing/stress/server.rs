@@ -110,20 +110,6 @@ struct Store {
     kept: Mutex<VecDeque<NumberedConnection>>,
 }
 
-impl Store {
-    fn workload(&self) -> Option<&Workload> {
-        self.setup.as_ref().map(|setup| &setup.workload)
-    }
-
-    /// Close the database, and the connections to it that the server keeps.
-    fn close(&mut self) {
-        self.kept.lock().unwrap().clear();
-        self.db = None;
-        // This is what triggers MVCC recovery
-        clear_database_registry();
-    }
-}
-
 struct SessionState {
     /// The name of the session in the SQL log, without its connection.
     name: String,
@@ -131,16 +117,6 @@ struct SessionState {
     /// True if the server closed the database after the session got a
     /// connection. The next statement of the session fails one time.
     reset: bool,
-}
-
-impl SessionState {
-    /// Give the name of the session and of its connection in the SQL log.
-    fn label(&self) -> String {
-        match &self.conn {
-            Some(conn) => session_label(&self.name, conn.number),
-            None => self.name.clone(),
-        }
-    }
 }
 
 /// What the server does with the rows of a statement.
@@ -808,6 +784,30 @@ impl Server {
             kind: ErrorKind::Storage,
             message: format!("the server cannot save the setup of the database: {error}"),
         })
+    }
+}
+
+impl Store {
+    fn workload(&self) -> Option<&Workload> {
+        self.setup.as_ref().map(|setup| &setup.workload)
+    }
+
+    /// Close the database, and the connections to it that the server keeps.
+    fn close(&mut self) {
+        self.kept.lock().unwrap().clear();
+        self.db = None;
+        // This is what triggers MVCC recovery
+        clear_database_registry();
+    }
+}
+
+impl SessionState {
+    /// Give the name of the session and of its connection in the SQL log.
+    fn label(&self) -> String {
+        match &self.conn {
+            Some(conn) => session_label(&self.name, conn.number),
+            None => self.name.clone(),
+        }
     }
 }
 

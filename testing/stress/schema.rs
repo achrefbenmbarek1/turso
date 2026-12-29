@@ -21,15 +21,6 @@ const NOUNS: &[&str] = &[
     "leaf", "root", "seed", "fruit", "flower", "grass", "stone", "sand", "wave", "wind", "rain",
 ];
 
-impl Table {
-    pub(crate) fn primary_key(&self) -> &Column {
-        self.columns
-            .iter()
-            .find(|col| col.constraints.contains(&Constraint::PrimaryKey))
-            .expect("Table should have a primary key")
-    }
-}
-
 /// Make tables with random names and random columns. Without `table_count`,
 /// the number of tables is random too.
 pub(crate) fn random_tables(rng: &mut CommandRng, table_count: Option<usize>) -> Vec<Table> {
@@ -247,5 +238,14 @@ fn map_sqlite_type(type_str: &str) -> DataType {
         DataType::Real
     } else {
         DataType::Numeric
+    }
+}
+
+impl Table {
+    pub(crate) fn primary_key(&self) -> &Column {
+        self.columns
+            .iter()
+            .find(|col| col.constraints.contains(&Constraint::PrimaryKey))
+            .expect("Table should have a primary key")
     }
 }
