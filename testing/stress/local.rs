@@ -9,6 +9,7 @@
 use std::process::ExitCode;
 
 use rand::Rng;
+use turso_stress::sync::atomic::{AtomicUsize, Ordering};
 use turso_stress::sync::Arc;
 
 use crate::commands::{self, Command};
@@ -40,7 +41,7 @@ const PARALLEL_COMMANDS: &[(Command, u32)] = &[
 const SERIAL_COMMANDS: &[(Command, u32)] =
     &[(Command::Reopen, 3), (Command::SqliteIntegrityCheck, 1)];
 
-/// The largest number of commands that one task runs in one round.
+/// The largest number of commands of one round, for each task of the round.
 const MAX_TASK_COMMANDS: usize = 8;
 
 /// A serial command runs after one round in this number of rounds.
@@ -165,24 +166,36 @@ async fn run(opts: LocalOpts) -> Result<(), Error> {
     let mut round: u64 = 0;
     while remaining > 0 {
         // The number of tasks changes from round to round, so that the run
-        // has phases with much contention and phases with none.
-        let tasks = rng.random_range(1..=opts.nr_threads.max(1));
+        // has phases with much contention and phases with none. One half of
+        // the rounds have all the tasks, so that most commands of a run with
+        // few tasks also run at the same time as a different command.
+        let max_tasks = opts.nr_threads.max(1);
+        let tasks = if rng.random_ratio(1, 2) {
+            max_tasks
+        } else {
+            rng.random_range(1..=max_tasks)
+        };
+        let round_commands = (tasks * rng.random_range(1..=MAX_TASK_COMMANDS)).min(remaining);
+        remaining -= round_commands;
+        // The tasks take the commands of the round from one count. Thus each
+        // task has work until the round ends, and no task continues alone.
+        let commands_left = Arc::new(AtomicUsize::new(round_commands));
         let mut handles = Vec::with_capacity(tasks);
         for task in 0..tasks {
-            let task_commands = rng.random_range(1..=MAX_TASK_COMMANDS).min(remaining);
-            if task_commands == 0 {
-                break;
-            }
-            remaining -= task_commands;
             let server = server.clone();
             let parallel_commands = parallel_commands.clone();
             let progress = progress.clone();
+            let commands_left = commands_left.clone();
             let seed = global_seed
                 .wrapping_add(round.wrapping_mul(1000))
                 .wrapping_add(task as u64 + 1);
             handles.push(turso_stress::future::spawn(async move {
                 let mut rng = CommandRng::new(seed);
-                for _ in 0..task_commands {
+                let take_command = |left: usize| left.checked_sub(1);
+                while commands_left
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, take_command)
+                    .is_ok()
+                {
                     let command = rng.choose_weighted(&parallel_commands);
                     run_command(&server, command, &mut rng).await?;
                     progress.tick();
