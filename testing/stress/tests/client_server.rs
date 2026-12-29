@@ -145,6 +145,66 @@ fn only_the_commands_that_need_the_server_fail_without_it() {
     }
 }
 
+/// The restart loop of the server container. Each start of a server that
+/// opens the database writes about 0.5 MB to the output of Antithesis, so a
+/// server that stops again and again must start less and less often.
+#[cfg(unix)]
+#[test]
+fn the_restart_loop_waits_longer_after_each_short_run_of_the_server() {
+    // This server is a function of the shell of the loop, so it can change
+    // the clock of the shell. Each run stops immediately. Run 8 looks like a
+    // run of 20 s, and the runs 9 to 16 look like runs of 30 s.
+    let server = "runs=0
+        server() {
+            runs=$(( runs + 1 ))
+            if (( runs == 8 )); then SECONDS=$(( SECONDS + 20 )); fi
+            if (( runs >= 9 && runs <= 16 )); then SECONDS=$(( SECONDS + 30 )); fi
+            return 1
+        }";
+
+    let pauses = run_restart_loop(Path::new("."), server, &["server"], 17);
+
+    // The pause doubles to its upper limit after each short run, and a run
+    // of 20 s is a short run. The pause halves to its lower limit after each
+    // run of 30 s.
+    let expected = [
+        "0.400", "0.800", "1.600", "3.200", "6.400", "12.800", "25.600", "25.600", "12.800",
+        "6.400", "3.200", "1.600", "0.800", "0.400", "0.200", "0.200", "0.400",
+    ];
+    assert_eq!(pauses, expected);
+}
+
+/// Run the restart loop of the server container in the directory `dir`, and
+/// give the pauses that the loop asks for. `server` is the command of the
+/// server, and `functions` are shell commands that run before the loop. The
+/// `sleep` of the loop is a shell function that does not wait: it records
+/// the pause, and it ends the loop after `pauses` pauses.
+#[cfg(unix)]
+fn run_restart_loop(dir: &Path, functions: &str, server: &[&str], pauses: usize) -> Vec<String> {
+    let script = format!(
+        "{functions}
+        pauses=()
+        sleep() {{
+            pauses+=(\"$1\")
+            if (( ${{#pauses[@]}} == {pauses} )); then
+                printf '%s\\n' \"${{pauses[@]}}\" >&2
+                exit 0
+            fi
+        }}
+        . \"$0\" \"$@\""
+    );
+    let output = Command::new("bash")
+        .current_dir(dir)
+        .args(["-c", &script])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/docker-server.sh"))
+        .args(server)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}{stderr}", stdout(&output));
+    stderr.lines().map(str::to_string).collect()
+}
+
 fn start_server(db_file: &Path, address: &str) -> Server {
     let child = Command::new(TURSO_STRESS)
         .args(["server", "--listen", address, "--db-file"])

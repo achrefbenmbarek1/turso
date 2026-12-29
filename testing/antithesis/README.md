@@ -86,6 +86,9 @@ to. Together, that is about 0.5 MB for each server process. The template limits 
   time for each timeline.
 - A later server process reports nothing before it opens the database. Thus a server that starts again and gets no
   request writes nothing.
+- The loop in the `stress-server` container doubles its pause, up to 25.6 seconds, after each run of the server of
+  less than 30 seconds. It halves the pause, down to 0.2 seconds, after a longer run. Thus the server starts less
+  than 250 times in one hour.
 
 To add a property that a command examines, do these steps:
 
