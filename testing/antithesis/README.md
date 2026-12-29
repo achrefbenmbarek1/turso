@@ -242,8 +242,9 @@ INSERT INTO t (x) VALUES (1); -- [session:12:hot-rows-0f3a9c61d2e4b7a8 conn:5] O
 ```
 
 A session is one run of a test command. `conn:5` is the database connection that ran the statement. Two sessions
-that have the same number used the same connection, one after the other. The session `copy` has the statements that
-Turso runs on the copy of the database for SQLite.
+that have the same number used the same connection, one after the other. The numbers of the sessions and of the
+connections start at 0 in each server process. The line `-- the server process starts` shows where the lines of a
+new process start. The session `copy` has the statements that Turso runs on the copy of the database for SQLite.
 
 A database in MVCC mode stays in MVCC mode, and `sqlite3` cannot read it. To read it with `sqlite3`, change a copy
 to WAL mode with `tursodb` and `PRAGMA journal_mode = wal`. Sometimes it's

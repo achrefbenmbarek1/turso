@@ -133,7 +133,8 @@ enum Rows {
 struct NumberedConnection {
     conn: Connection,
     /// The SQL log shows this number, so that a reader of the log sees which
-    /// sessions used the same connection.
+    /// sessions used the same connection. The numbers start at 0 in each
+    /// server process.
     number: u64,
 }
 
@@ -148,8 +149,13 @@ impl Server {
         let memory_io = setup
             .as_ref()
             .and_then(|setup| memory_io(setup.workload.vfs.as_deref()));
+        let sql_logger = SqlLogger::new(&format!("{db_file}.sql"), setup.is_some())?;
+        // The numbers of the sessions and of the connections start again in
+        // each server process. This line shows where the lines of a process
+        // start.
+        sql_logger.log(SERVER_LABEL, "-- the server process starts", "OK");
         Ok(Arc::new(Self {
-            sql_logger: SqlLogger::new(&format!("{db_file}.sql"), setup.is_some())?,
+            sql_logger,
             db_file,
             durable,
             started: Instant::now(),
@@ -1634,6 +1640,11 @@ mod session_tests {
             values(&server, session).await,
             vec![vec![Value::Integer(1)]]
         );
+        // The two processes number their sessions and their connections
+        // from 0. The log shows where the lines of each process start.
+        let sql_log = std::fs::read_to_string(dir.path().join("test.db.sql")).unwrap();
+        let starts = sql_log.matches("-- the server process starts;").count();
+        assert_eq!(starts, 2, "{sql_log}");
     }
 
     #[tokio::test]
