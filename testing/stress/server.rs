@@ -143,6 +143,17 @@ impl SessionState {
     }
 }
 
+/// What the server does with the rows of a statement.
+#[derive(Clone, Copy, PartialEq)]
+enum Rows {
+    /// Read all the rows and discard them.
+    Discard,
+    /// Read all the rows and give the first `MAX_FETCHED_ROWS` of them.
+    Give,
+    /// Give the first row, and drop the statement before it reads more.
+    First,
+}
+
 struct NumberedConnection {
     conn: Connection,
     /// The SQL log shows this number, so that a reader of the log sees which
@@ -215,7 +226,9 @@ impl Server {
             return;
         };
         if !conn.conn.is_autocommit().unwrap_or(true) {
-            let _ = self.run(&label, &conn.conn, "ROLLBACK", false).await;
+            let _ = self
+                .run(&label, &conn.conn, "ROLLBACK", Rows::Discard)
+                .await;
         }
         if !conn.conn.is_autocommit().unwrap_or(false) {
             // The rollback failed. The connection goes away, and that rolls
@@ -522,7 +535,13 @@ impl Server {
                     })
                 }
             };
-            let mut result = self.run(&label, &conn, sql, fetch || check.is_some()).await;
+            let rows = match check {
+                Some(check) if checks::examines_one_row(check) => Rows::First,
+                Some(_) => Rows::Give,
+                None if fetch => Rows::Give,
+                None => Rows::Discard,
+            };
+            let mut result = self.run(&label, &conn, sql, rows).await;
             if let (Some(check), Ok(rows)) = (check, &mut result) {
                 let tx_mode = store
                     .workload()
@@ -653,7 +672,7 @@ impl Server {
         // The page size can only change while the database is empty.
         if let Some(page_size) = setup.page_size {
             let sql = format!("PRAGMA page_size = {page_size}");
-            self.run(SERVER_LABEL, conn, &sql, false).await?;
+            self.run(SERVER_LABEL, conn, &sql, Rows::Discard).await?;
         }
         for sql in &setup.ddl {
             self.run_with_busy_retry(conn, sql).await?;
@@ -665,7 +684,7 @@ impl Server {
         let mut tries = 0;
         loop {
             tries += 1;
-            match self.run(SERVER_LABEL, conn, sql, false).await {
+            match self.run(SERVER_LABEL, conn, sql, Rows::Discard).await {
                 Err(turso::Error::Busy(_) | turso::Error::BusySnapshot(_))
                     if tries < SETUP_BUSY_TRIES => {}
                 result => return result.map(|_| ()),
@@ -684,7 +703,7 @@ impl Server {
             db.connect()?
         };
         conn.busy_timeout(Duration::from_millis(workload.busy_timeout_ms))?;
-        self.run(label, &conn, "PRAGMA data_sync_retry = 1", false)
+        self.run(label, &conn, "PRAGMA data_sync_retry = 1", Rows::Discard)
             .await?;
         Ok(conn)
     }
@@ -696,12 +715,14 @@ impl Server {
         tx_mode: TxMode,
     ) -> turso::Result<()> {
         let wanted = tx_mode.journal_mode();
-        let current = self.run(label, conn, "PRAGMA journal_mode", true).await?;
+        let current = self
+            .run(label, conn, "PRAGMA journal_mode", Rows::Give)
+            .await?;
         if journal_mode_is(&current, wanted) {
             return Ok(());
         }
         let sql = format!("PRAGMA journal_mode = {wanted}");
-        let changed = self.run(label, conn, &sql, true).await?;
+        let changed = self.run(label, conn, &sql, Rows::Give).await?;
         if journal_mode_is(&changed, wanted) {
             Ok(())
         } else {
@@ -711,27 +732,34 @@ impl Server {
         }
     }
 
-    /// Run one statement to its end, write it to the SQL log, and fail the
-    /// run if its error shows an engine bug.
+    /// Run one statement, write it to the SQL log, and fail the run if its
+    /// error shows an engine bug.
     async fn run(
         &self,
         label: &str,
         conn: &Connection,
         sql: &str,
-        fetch: bool,
+        rows: Rows,
     ) -> turso::Result<Vec<Vec<Value>>> {
         let result = async {
-            let mut rows = conn.query(sql, ()).await?;
+            let mut statement = conn.query(sql, ()).await?;
             let mut fetched = Vec::new();
             // The server reads all rows, so that it also sees the errors
             // that a scan hits after its first row.
-            while let Some(row) = rows.next().await? {
-                if fetch && fetched.len() < MAX_FETCHED_ROWS {
+            while let Some(row) = statement.next().await? {
+                if rows != Rows::Discard && fetched.len() < MAX_FETCHED_ROWS {
                     fetched.push(
                         (0..row.column_count())
                             .map(|column| row.get_value(column).map(value))
                             .collect::<turso::Result<Vec<Value>>>()?,
                     );
+                }
+                if rows == Rows::First {
+                    // The statement did not come to its end, and the engine
+                    // must end it when the server drops it. The tool did
+                    // this before it had a server, also in an open
+                    // transaction and in a savepoint.
+                    break;
                 }
             }
             Ok(fetched)
@@ -739,8 +767,8 @@ impl Server {
         .await;
         match &result {
             // The rows of a check are what a reader of the log looks for.
-            Ok(rows) if fetch => {
-                let mut text = format!("OK {rows:?}");
+            Ok(fetched) if rows != Rows::Discard => {
+                let mut text = format!("OK {fetched:?}");
                 if let Some((end, _)) = text.char_indices().nth(MAX_LOGGED_ROW_CHARS) {
                     text.truncate(end);
                     text.push_str("...");
@@ -1127,6 +1155,47 @@ mod session_tests {
             panic!("the check gave {response:?}");
         };
         assert!(outcome.result.is_err(), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn the_server_drops_the_statement_of_a_one_row_check_after_its_first_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server_with_table(dir.path(), TxMode::SQLite, None, false).await;
+        let session = server.open_session("check");
+        // The second row of this statement is an error.
+        let sql = "SELECT 0, 0, 0 UNION ALL SELECT abs(-9223372036854775808), 0, 0";
+        assert!(run(&server, session, sql).await.is_err());
+        let one_row_check = Request::Statement {
+            sql: sql.to_string(),
+            fetch: true,
+            check: Some(Check::Checkpoint {
+                mode: "PASSIVE".to_string(),
+            }),
+        };
+        let first_row = Ok(vec![vec![Value::Integer(0); 3]]);
+
+        let response = server.handle(session, one_row_check.clone()).await;
+        let Response::Statement(outcome) = response else {
+            panic!("the check gave {response:?}");
+        };
+        assert_eq!(outcome.result, first_row);
+
+        // A transaction continues after a statement that the server dropped.
+        run(&server, session, "BEGIN").await.unwrap();
+        run(&server, session, "INSERT INTO t (value) VALUES (1)")
+            .await
+            .unwrap();
+        let response = server.handle(session, one_row_check).await;
+        let Response::Statement(outcome) = response else {
+            panic!("the check gave {response:?}");
+        };
+        assert_eq!(outcome.result, first_row);
+        assert!(!outcome.autocommit);
+        run(&server, session, "COMMIT").await.unwrap();
+        assert_eq!(
+            values(&server, session).await,
+            vec![vec![Value::Integer(1)]]
+        );
     }
 
     #[tokio::test]

@@ -17,6 +17,14 @@ pub(crate) fn examine(check: &Check, tx_mode: TxMode, rows: &[Vec<Value>]) -> Re
     }
 }
 
+/// True if the check examines only the first row of its statement.
+pub(crate) fn examines_one_row(check: &Check) -> bool {
+    match check {
+        Check::Integrity { .. } => false,
+        Check::Fts { .. } | Check::Checkpoint { .. } => true,
+    }
+}
+
 /// Examine the rows of the integrity check of SQLite.
 pub(crate) fn sqlite_integrity(rows: &[String]) -> Result<(), String> {
     let passed = rows
